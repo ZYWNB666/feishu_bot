@@ -25,8 +25,18 @@ alert_rules_bp = Blueprint("alert_rules", __name__)
 _UPDATABLE_FIELDS = (
     'group_id', 'users', 'alert_id', 'rank', 'alertmanager_url', 'project',
     'remark', 'label_rules', 'template_type', 'silence_type', 'grafana_url',
-    'oncall_sync', 'flashcat_schedule_id', 'trend_policy',
+    'oncall_sync', 'flashcat_schedule_id', 'flashcat_channel_id', 'trend_policy',
 )
+
+
+def _channel_id(value):
+    if value is None or value == '':
+        return None
+    channel_id = str(value).strip()
+    if (not channel_id.isascii() or not channel_id.isdecimal()
+            or len(channel_id) > 64 or int(channel_id) == 0):
+        raise ValueError('flashcat_channel_id 必须为正整数或 null')
+    return channel_id
 
 
 def _serialize_trend_policy(value):
@@ -70,17 +80,14 @@ def create_alert_rule():
     users_json = json.dumps(data['users']) if isinstance(data['users'], list) else data['users']
     label_rules_json = json.dumps(data.get('label_rules')) if data.get('label_rules') else None
     try:
+        channel_id = _channel_id(data.get('flashcat_channel_id'))
         policy_json = _serialize_trend_policy(data['trend_policy']) if 'trend_policy' in data else None
     except (ValueError, TypeError) as error:
         return jsonify({"code": 400, "msg": str(error)}), 400
 
-    sql = """
-        INSERT INTO alert_config
-        (group_id, users, alert_id, `rank`, alertmanager_url, project, remark, label_rules,
-         template_type, silence_type, grafana_url, oncall_sync, flashcat_schedule_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    """
-
+    columns = ['group_id', 'users', 'alert_id', '`rank`', 'alertmanager_url', 'project',
+               'remark', 'label_rules', 'template_type', 'silence_type', 'grafana_url',
+               'oncall_sync', 'flashcat_schedule_id']
     values = (
         data['group_id'],
         users_json,
@@ -98,9 +105,13 @@ def create_alert_rule():
     )
     # 未传入新字段时保留旧 INSERT，兼容尚未执行迁移的数据库。
     if 'trend_policy' in data:
-        sql = sql.replace('flashcat_schedule_id)', 'flashcat_schedule_id, trend_policy)')
-        sql = sql.replace('VALUES (', 'VALUES (%s, ', 1)
+        columns.append('trend_policy')
         values = (*values, policy_json)
+    if channel_id is not None:
+        columns.append('flashcat_channel_id')
+        values = (*values, channel_id)
+    placeholders = ', '.join(['%s'] * len(columns))
+    sql = f"INSERT INTO alert_config ({', '.join(columns)}) VALUES ({placeholders})"
 
     try:
         with db_cursor() as (conn, cursor):
@@ -128,6 +139,7 @@ def update_alert_rule(rule_id):
         return jsonify({"code": 400, "msg": "请求体不能为空"}), 400
 
     try:
+        channel_id = _channel_id(data.get('flashcat_channel_id'))
         policy_json = _serialize_trend_policy(data['trend_policy']) if 'trend_policy' in data else None
     except (ValueError, TypeError) as error:
         return jsonify({"code": 400, "msg": str(error)}), 400
@@ -149,6 +161,8 @@ def update_alert_rule(rule_id):
             values.append(json.dumps(data['label_rules']) if data['label_rules'] else None)
         elif field in ('alertmanager_url', 'grafana_url', 'flashcat_schedule_id'):
             values.append(data.get(field) or None)
+        elif field == 'flashcat_channel_id':
+            values.append(channel_id)
         elif field == 'oncall_sync':
             values.append(int(data.get('oncall_sync', 0)))
         elif field == 'trend_policy':

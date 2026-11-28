@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from feishu_utils import alert_handler as handler
+from alerts_format import flashcat_utils
 from utils.bounded_cache import BoundedTTLCache
 
 
@@ -192,6 +193,64 @@ class PhonePolicyTests(unittest.TestCase):
             direct.assert_not_called()
             self.assertEqual(event.call_args.args[2], 'custom-key')
             self.assertEqual(legacy.call_args.args[1], 'custom-key')
+
+    def test_routes_use_their_own_channels_and_report_delivery_failures(self):
+        self.at(12)
+        self.data['alerts'][0]['labels'].update(FLASHCAT_CHANNEL_ID='999',
+                                               flashcat_phone_integration_key='source-key')
+        with ExitStack() as stack:
+            def mock(name, **kwargs):
+                return stack.enter_context(patch.object(handler, name, **kwargs))
+            mock('alert_data_api', return_value=(['severity: phone'], ['phone'], 'maid', {}))
+            mock('_get_oncall_mentioned_users', return_value=[])
+            mock('update_message_id')
+            mock('save_card_content')
+            mock('probe_flashcat_api', return_value=(True, ''))
+            stack.enter_context(patch.object(handler.Config, 'FLASHCAT_APP_KEY', 'app'))
+            lookup = mock('get_channel_grafana_integration_key', side_effect=['key-1', 'key-2', ''])
+            send = mock('send_phone_alert', side_effect=[True, False])
+            legacy = mock('_create_phone_incident')
+            card = mock('build_biz_firing_card', return_value='{}')
+            for channel, severity in [('1', 'phone'), ('2', 'p0'), ('3', 'p0')]:
+                route = dict(self.route, group_id='group-' + channel, flashcat_channel_id=channel)
+                handler._process_single_alert_config(self.data, route, 'DatabaseDown', Mock())
+                lookup.assert_called_with('app', channel, 'maid')
+                self.assertEqual(card.call_args.args[1], severity)
+                if severity == 'p0':
+                    self.assertIn(channel, card.call_args.kwargs['severity_note'])
+            self.assertEqual([c.args[1] for c in send.call_args_list], ['key-1', 'key-2'])
+            legacy.assert_not_called()
+
+    def test_dedicated_lookup_matches_unique_enabled_grafana_across_pages(self):
+        def page(n, entries):
+            response = Mock(status_code=200)
+            response.json.return_value = {'data': {'p': n, 'limit': 1, 'total': 2, 'items': entries}}
+            return response
+        plugin = {'channel_id': 1, 'status': 'enabled', 'plugin_type': 'grafana.alert',
+                  'integration_key': 'key'}
+        for other, expected in [(dict(plugin, channel_id=2), 'key'),
+                                (dict(plugin, status='disabled'), 'key'),
+                                (dict(plugin, plugin_type='other'), 'key'), (plugin, '')]:
+            with patch.object(flashcat_utils.requests, 'post',
+                              side_effect=[page(1, [other]), page(2, [plugin])]) as post:
+                self.assertEqual(flashcat_utils.get_channel_grafana_integration_key('app', '1', 'maid'), expected)
+                self.assertEqual(post.call_args.kwargs['json']['channel_id'], 1)
+                self.assertEqual(post.call_args.kwargs['json']['p'], 2)
+
+    def test_phone_webhook_validates_receipt_and_does_not_forward_routing_keys(self):
+        self.data['alerts'][0]['labels']['flashcat_phone_integration_key'] = 'another-group'
+        self.data['commonLabels'] = self.data['alerts'][0]['labels']
+        for response, accepted in [({'request_id': 'ok', 'data': {}}, True),
+                                   ({'request_id': 'bad', 'error': {'code': 'Rejected'}}, False),
+                                   ({}, False)]:
+            with patch.object(flashcat_utils.requests, 'post', return_value=Mock(status_code=200)) as post:
+                post.return_value.json.return_value = response
+                self.assertIs(flashcat_utils.send_phone_alert(self.data, 'dedicated', 'maid'), accepted)
+                payload = post.call_args.kwargs['json']
+                self.assertEqual(payload['alerts'][0]['labels']['severity'], 'Critical')
+                self.assertNotIn('flashcat_phone_integration_key', payload['commonLabels'])
+                self.assertNotIn('flashcat_phone_integration_key', payload['alerts'][0]['labels'])
+        self.assertEqual(self.data['alerts'][0]['labels']['severity'], 'phone')
 
     def test_missing_or_empty_label_preserves_defaults(self):
         for value in (None, '', '   '):

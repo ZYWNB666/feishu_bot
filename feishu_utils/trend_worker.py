@@ -4,7 +4,7 @@ import json
 import logging
 import threading
 import time
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 
 from config.constants import (
     TREND_CHECK_SECONDS, TREND_SENT_CHECK_SECONDS,
@@ -45,7 +45,14 @@ def cleanup_decision_logs():
 def run_pending_once(feishu_client):
     if not trend_gate.trends_enabled():
         return
-    for row in trend_gate.due_active():
+    rows = trend_gate.due_active()
+    # 留出普通 resolved webhook 和恢复卡片更新的时间，再核对长期已通知的记录。
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=trend_gate.TREND_DEDUP_SECONDS)
+    old_sent = {row['rule_uid'] for row in rows if row.get('status') == 'sent'
+                and row.get('last_sent_at')
+                and row['last_sent_at'].replace(tzinfo=timezone.utc) < cutoff}
+    normal = trend_gate.normal_rule_evaluations(old_sent)
+    for row in rows:
         key = (row['rule_uid'], row['group_id'], row['fingerprint'])
         payload = row.get('payload') or {}
         if isinstance(payload, str):
@@ -61,7 +68,10 @@ def run_pending_once(feishu_client):
         with route_context(payload, key[1]):
             try:
                 with trend_gate.lock_for(key):
-                    _process_pending_row(key, feishu_client)
+                    normal_at = normal.get(key[0])
+                    if normal_at:
+                        normal_at = min(normal_at, cutoff)
+                    _process_pending_row(key, feishu_client, normal_at)
             except Exception:
                 logger.exception("待观察告警复查失败: %s", key)
                 try:
@@ -74,7 +84,7 @@ def run_pending_once(feishu_client):
         cleanup_decision_logs()
 
 
-def _process_pending_row(key, feishu_client):
+def _process_pending_row(key, feishu_client, normal_at=None):
     # 与 HTTP 线程共用实例锁，避免恢复通知和待观察发送交错。
     current = trend_gate.get_state(key)
     if not current or current['status'] not in ('pending', 'sent'):
@@ -88,6 +98,13 @@ def _process_pending_row(key, feishu_client):
     with route_context(data, key[1]):
         logger.info('event=trend.recheck rule_uid=%s state=%s cancel_streak=%s',
                     key[0], current['status'], current.get('cancel_streak', 0))
+        # 在实例锁内重新比较时间，旧评估不能关闭并发 webhook 刚发送的新一轮。
+        if (normal_at and current['status'] == 'sent' and current.get('last_sent_at')
+                and normal_at > current['last_sent_at'].replace(tzinfo=timezone.utc)):
+            reason = 'Grafana规则及实例已恢复正常，停止已通知记录的后台复查'
+            trend_gate.mark_resolved(key, reason)
+            trend_gate.log_decision(key, trend_gate.Decision('cancel', None, reason))
+            return
         _process_pending_state(key, feishu_client, current, data)
 
 

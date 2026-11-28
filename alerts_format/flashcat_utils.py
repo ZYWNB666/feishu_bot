@@ -331,6 +331,43 @@ def get_oncall_open_ids(app_key: str, schedule_id: int, maid: str = None) -> lis
     return open_ids
 
 
+def get_channel_grafana_integration_key(app_key: str, channel_id: str, maid: str) -> str:
+    """从指定空间读取启用的 Grafana 专属集成。响应包含密钥，不记录原文。"""
+    try:
+        channel = int(channel_id)
+        page = 1
+        keys = []
+        while True:
+            resp = requests.post(f"{FLASHCAT_API_BASE}/channel/integration/list",
+                                 params={"app_key": app_key},
+                                 json={"channel_id": channel, "p": page, "limit": 100},
+                                 timeout=FLASHCAT_API_TIMEOUT, allow_redirects=False)
+            result = resp.json()
+            if resp.status_code != 200 or result.get("error"):
+                raise FlashcatResponseError("专属集成查询失败")
+            data = result["data"]
+            if data["p"] != page or data["limit"] <= 0:
+                raise FlashcatResponseError("专属集成分页无效")
+            for item in data["items"]:
+                if (str(item["channel_id"]) == str(channel) and item["status"] == "enabled"
+                        and item["plugin_type"] == "grafana.alert"):
+                    keys.append(item["integration_key"])
+            if page * data["limit"] >= data["total"]:
+                break
+            if not data["items"]:
+                raise FlashcatResponseError("专属集成列表不完整")
+            page += 1
+        if len(keys) == 1 and isinstance(keys[0], str) and keys[0].strip():
+            return keys[0].strip()
+        logger.error("Flashcat 通道未找到唯一可用的 Grafana 集成: maid=%s channel=%s count=%s",
+                     maid, channel_id, len(keys))
+    except (requests.RequestException, KeyError, ValueError, TypeError, AttributeError,
+            FlashcatResponseError) as exc:
+        logger.error("Flashcat 通道集成读取失败: maid=%s channel=%s error_type=%s",
+                     maid, channel_id, type(exc).__name__)
+    return ""
+
+
 def send_phone_alert(data: dict, integration_key: str, maid: str = None) -> bool:
     """发送电话告警到 Flashcat（Grafana 兼容接口）
 
@@ -356,23 +393,27 @@ def send_phone_alert(data: dict, integration_key: str, maid: str = None) -> bool
         labels = alert.get("labels", {})
         if isinstance(labels, dict):
             labels["severity"] = "Critical"
+            labels.pop("flashcat_phone_integration_key", None)
 
     # 替换 commonLabels 中的 severity
     common_labels = phone_data.get("commonLabels", {})
-    if isinstance(common_labels, dict) and "severity" in common_labels:
-        common_labels["severity"] = "Critical"
+    if isinstance(common_labels, dict):
+        if "severity" in common_labels:
+            common_labels["severity"] = "Critical"
+        common_labels.pop("flashcat_phone_integration_key", None)
 
     url = f"{FLASHCAT_API_BASE}/event/push/alert/grafana?integration_key={integration_key}"
     try:
-        resp = requests.post(url, json=phone_data, timeout=FLASHCAT_API_TIMEOUT)
-        resp.raise_for_status()
-        logger.info(
-            "电话告警发送成功: maid=%s status=%s body=%s",
-            maid, resp.status_code, resp.text[:200]
-        )
+        resp = requests.post(url, json=phone_data, timeout=FLASHCAT_API_TIMEOUT, allow_redirects=False)
+        result = resp.json()
+        if (resp.status_code != 200 or not isinstance(result, dict) or result.get("error")
+                or not result.get("request_id") or not isinstance(result.get("data"), dict)):
+            logger.error("Flashcat 未确认接收电话事件: maid=%s status=%s", maid, resp.status_code)
+            return False
+        logger.info("Flashcat 已接收电话事件: maid=%s request_id=%s", maid, result["request_id"])
         return True
-    except Exception as e:
-        logger.error("电话告警发送失败: maid=%s error=%s", maid, e)
+    except (requests.RequestException, ValueError) as exc:
+        logger.error("Flashcat 电话事件请求失败: maid=%s error_type=%s", maid, type(exc).__name__)
         return False
 
 

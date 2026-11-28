@@ -237,6 +237,7 @@ def _evict_dedup(key: str, cache: BoundedTTLCache = None, lock: threading.Lock =
 from alerts_format.flashcat_utils import (
     get_oncall_open_ids,
     send_phone_alert,
+    get_channel_grafana_integration_key,
     create_phone_incident,
     create_phone_incident_from_event,
     probe_flashcat_api,
@@ -906,6 +907,7 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
     # Probe Flashcat before attempting any phone alert. A failed preflight
     # becomes an explicit P0 fallback and skips all phone API calls.
     phone_degradation_reason = None
+    incident_id = None
     if is_phone_alert and not is_resolved:
         phone_degradation_reason = _night_phone_degradation_reason(data, config_row.get('group_id', ''))
         if not phone_degradation_reason and not Config.FLASHCAT_APP_KEY:
@@ -916,6 +918,17 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
                 phone_degradation_reason = (
                     f"\u7535\u8bdd\u544a\u8b66\u56e0\u4e3a {probe_reason}\uff0c\u5df2\u964d\u7ea7\u4e3a P0"
                 )
+        if not phone_degradation_reason:
+            route_channel = config_row.get('flashcat_channel_id')
+            if route_channel:
+                logger.info("event=phone.route maid=%s channel_id=%s", maid, route_channel)
+                key = get_channel_grafana_integration_key(Config.FLASHCAT_APP_KEY, route_channel, maid)
+                if not key:
+                    phone_degradation_reason = f"无法确定通道 {route_channel} 的专属 Grafana 集成，电话告警已降级为 P0"
+                elif not send_phone_alert(data, key, maid=maid):
+                    phone_degradation_reason = f"通道 {route_channel} 的电话事件未确认接收，已降级为 P0"
+            else:
+                incident_id = _create_phone_incident(data, maid)
         if phone_degradation_reason:
             alert_severity = "p0"
             alerts = ['severity: p0' if line.startswith('severity: ') else line for line in alerts]
@@ -927,13 +940,6 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
     # 判断模板类型（默认 ops）
     template_type = config_row.get('template_type', 'ops')
     group_id = config_row['group_id']
-
-    # phone 级别仅 firing 时触发电话，resolved 不打电话
-    # 创建 Flashcat incident 以触发电话通知，返回 incident_id 用于卡片认领按钮
-    incident_id = None
-    if is_phone_alert and not is_resolved and not phone_degradation_reason:
-        logger.info("trigger phone alert and create Flashcat incident: maid=%s", maid)
-        incident_id = _create_phone_incident(data, maid)
 
     # ---------- resolved 告警：原地更新原告警卡片 ----------
     if is_resolved:

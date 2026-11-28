@@ -761,6 +761,66 @@ class RecoveryConfirmationTests(unittest.TestCase):
                                             'labels': {'alertname': 'test'}}]}}
         self.route = {'id': 1, 'group_id': 'g', 'trend_policy': {'rule_uids': ['r'], 'confirm_cycles': 2}}
 
+    def test_reconcile_requires_recent_healthy_normal_rule_and_instances(self):
+        now = datetime.now(timezone.utc)
+        rule = {'uid': 'r', 'state': 'inactive', 'health': 'ok', 'alerts': [{'state': 'Normal'}],
+                'lastEvaluation': now.isoformat()}
+        group = {'interval': 30, 'rules': [rule]}
+        body = {'status': 'success', 'data': {'groups': [group]}}
+        with patch.object(trend_gate, '_request_json', return_value=body) as query:
+            self.assertEqual(trend_gate.normal_rule_evaluations({'r'}), {'r': now})
+            self.assertEqual(query.call_args.kwargs['params'], {'rule_uid': ['r']})
+            for change in ({'uid': 'other'}, {'state': 'firing'}, {'state': 'pending'},
+                           {'health': 'error'}, {'alerts': []}, {'isPaused': True},
+                           {'alerts': [{'state': 'Normal (NoData)'}]},
+                           {'lastEvaluation': (now - timedelta(minutes=5)).isoformat()}):
+                with self.subTest(change=change):
+                    group['rules'] = [dict(rule, **change)]
+                    self.assertEqual(trend_gate.normal_rule_evaluations({'r'}), {})
+            query.side_effect = trend_gate.requests.Timeout()
+            self.assertEqual(trend_gate.normal_rule_evaluations({'r'}), {})
+
+    def test_batch_reconciles_old_sent_even_when_metric_samples_are_unavailable(self):
+        now = datetime.now(timezone.utc)
+        old = dict(self.row, status='sent', rule_uid='r', group_id='g', fingerprint='f',
+                   last_sent_at=now - timedelta(days=20))
+        fresh = dict(old, fingerprint='fresh', last_sent_at=now)
+        pending = dict(old, rule_uid='other', status='pending')
+        rows = [old, fresh, pending]
+        with patch.object(trend_gate, 'trends_enabled', return_value=True), \
+             patch.object(trend_gate, 'due_active', return_value=rows), \
+             patch.object(trend_gate, 'normal_rule_evaluations', return_value={'r': now}) as lookup, \
+             patch.object(trend_gate, 'get_state', side_effect=rows), \
+             patch.object(trend_gate, 'state_maid', return_value=None), \
+             patch.object(trend_gate, 'mark_resolved') as resolved, \
+             patch.object(trend_gate, 'log_decision'), \
+             patch.object(trend_gate, 'enabled_policies', return_value={}), \
+             patch.object(trend_gate, 'global_policy', return_value=None), \
+             patch.object(trend_worker, '_process_pending_state') as process:
+            trend_worker.run_pending_once(object())
+            lookup.assert_called_once_with({'r'})
+            self.assertEqual(resolved.call_args.args[0], self.key)
+            self.assertEqual(resolved.call_count, 1)
+            self.assertEqual([c.args[2] for c in process.call_args_list], [fresh, pending])
+
+    def test_only_close_previously_sent_episode_older_than_confirmed_normal(self):
+        evaluated = datetime.now(timezone.utc)
+        self.row.update(status='sent', last_sent_at=evaluated - timedelta(days=20))
+        with patch.object(trend_gate, 'get_state', return_value=self.row), \
+             patch.object(trend_gate, 'state_maid', return_value=None), \
+             patch.object(trend_gate, 'mark_resolved') as resolved, \
+             patch.object(trend_gate, 'log_decision'), \
+             patch.object(trend_worker, '_process_pending_state') as process:
+            trend_worker._process_pending_row(self.key, object(), evaluated)
+            resolved.assert_called_once()
+            process.assert_not_called()
+            self.row['last_sent_at'] = evaluated + timedelta(seconds=1)
+            trend_worker._process_pending_row(self.key, object(), evaluated)
+            self.row.update(status='pending', last_sent_at=None)
+            trend_worker._process_pending_row(self.key, object(), evaluated)
+            self.assertEqual(process.call_count, 2)
+            self.assertEqual(resolved.call_count, 1)
+
     def test_cancel_streak_survives_checks_then_resolves(self):
         def schedule(key, reason, **kwargs):
             self.row['cancel_streak'] = kwargs.get('cancel_streak', 0)

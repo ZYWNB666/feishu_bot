@@ -683,6 +683,12 @@
                     <small>覆盖全局环境变量 FLASHCAT_SCHEDULE_ID；留空则使用全局配置</small>
                 </div>
 
+                <div class="form-group">
+                    <label for="flashcat_channel_id">Flashcat 电话通道 ID</label>
+                    <input type="text" id="flashcat_channel_id" name="flashcat_channel_id" pattern="[0-9]+" placeholder="协作空间 ID">
+                    <small>phone 告警使用该空间已启用的 Grafana 专属集成；留空沿用默认电话配置。</small>
+                </div>
+
                 <div class="form-group" id="usersGroup">
                     <label>通知人员ID <span class="required" id="usersRequired">*</span></label>
                     <div class="tag-input-container" id="usersContainer" onclick="focusUserInput()">
@@ -1099,7 +1105,8 @@
                 remark: document.getElementById('remark').value || null,
                 label_rules: getLabelRules(),
                 oncall_sync: oncallSync ? 1 : 0,
-                flashcat_schedule_id: document.getElementById('flashcat_schedule_id').value || null
+                flashcat_schedule_id: document.getElementById('flashcat_schedule_id').value || null,
+                flashcat_channel_id: document.getElementById('flashcat_channel_id').value.trim() || null
             };
 
             try {
@@ -1161,6 +1168,7 @@
                         // 填充 oncall 相关
                         document.getElementById('oncall_sync').checked = !!rule.oncall_sync;
                         document.getElementById('flashcat_schedule_id').value = rule.flashcat_schedule_id || '';
+                        document.getElementById('flashcat_channel_id').value = rule.flashcat_channel_id || '';
                         onOncallSyncChange();
 
                         // 填充users

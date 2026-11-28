@@ -377,6 +377,38 @@ def _request_json(url, params=None, auth=None, headers=None):
     return body
 
 
+def normal_rule_evaluations(uids):
+    """按 UID 返回最近一次确认整条规则正常的 UTC 评估时间，供旧 sent 记录对账。"""
+    if not uids:
+        return {}
+    url = f"{Config.GRAFANA_API_URL.rstrip('/')}/api/prometheus/grafana/api/v1/rules"
+    read_key = Config.GRAFANA_RULES_READ_KEY or Config.GRAFANA_API_KEY
+    try:
+        body = _request_json(url, params={'rule_uid': sorted(uids)},
+                             headers={'Authorization': f'Bearer {read_key}'})
+        if body['status'] != 'success':
+            return {}
+        now = datetime.now(timezone.utc)
+        normal = {}
+        for group in body['data']['groups']:
+            for rule in group['rules']:
+                uid = rule['uid']
+                if uid not in uids:
+                    continue
+                if (rule.get('state') != 'inactive' or rule.get('health') != 'ok'
+                        or rule.get('isPaused') or rule.get('lastError')
+                        or not rule.get('alerts')
+                        or any(alert.get('state') != 'Normal' for alert in rule['alerts'])):
+                    continue
+                evaluated = datetime.fromisoformat(rule['lastEvaluation'].replace('Z', '+00:00'))
+                if 0 <= (now - evaluated).total_seconds() <= 2 * group['interval']:
+                    normal[uid] = evaluated.astimezone(timezone.utc)
+        return normal
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
+        logger.warning('Grafana规则状态对账失败，继续原有复查: %s', error)
+        return {}
+
+
 def _load_rule(uid):
     now = time.monotonic()
     with _rule_cache_lock:
