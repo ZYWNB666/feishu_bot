@@ -11,7 +11,7 @@ from config.constants import (
     TREND_LOG_RETENTION_DAYS, TREND_LOG_CLEANUP_SECONDS,
 )
 from db.pool import db_cursor
-from feishu_utils import trend_gate, trend_digest
+from feishu_utils import trend_gate, trend_digest, ttft_phone
 from utils.alert_trace import route_context, set_maid
 
 logger = logging.getLogger(__name__)
@@ -102,6 +102,8 @@ def _process_pending_row(key, feishu_client, normal_at=None):
         if (normal_at and current['status'] == 'sent' and current.get('last_sent_at')
                 and normal_at > current['last_sent_at'].replace(tzinfo=timezone.utc)):
             reason = 'Grafana规则及实例已恢复正常，停止已通知记录的后台复查'
+            if ttft_phone.matches(data):
+                ttft_phone.record_recovery(data, ended_at=normal_at.timestamp())
             trend_gate.mark_resolved(key, reason)
             trend_gate.log_decision(key, trend_gate.Decision('cancel', None, reason))
             return
@@ -115,6 +117,11 @@ def _process_pending_state(key, feishu_client, current, data):
     with db_cursor(dictionary=True) as (conn, cursor):
         cursor.execute('SELECT * FROM alert_config WHERE id=%s', (current['config_id'],))
         config_row = cursor.fetchone()
+    if config_row and ttft_phone.matches(data):
+        try:
+            ttft_phone.restore_p0(data, config_row, current)
+        except Exception:
+            logger.exception('event=ttft_phone.restore_failed rule_uid=%s', key[0])
     policy = trend_gate.policy_for_route(config_row, data) if config_row else None
     try:
         if (config_row and (config_row.get('trend_policy') is not None
@@ -208,6 +215,10 @@ def start_trend_worker(feishu_client):
     # 复用原有唯一复查线程；运行时新增策略也能在缓存刷新后生效。
     def loop():
         while True:
+            try:
+                ttft_phone.run_due(feishu_client)
+            except Exception:
+                logger.exception('event=ttft_phone.recheck_failed')
             try:
                 run_pending_once(feishu_client)
             except Exception:

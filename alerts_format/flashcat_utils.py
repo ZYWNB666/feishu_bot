@@ -29,6 +29,47 @@ class FlashcatResponseError(RuntimeError):
     """Flashcat 返回了无法确认成功的 HTTP/JSON 响应。"""
 
 
+class PhoneDeliveryRejected(RuntimeError):
+    """服务端明确拒绝了本次拨号请求，后续可以重新核对指标再试。"""
+
+
+def _phone_receipt(response, report_rejection):
+    if report_rejection and response.status_code in (400, 401, 403, 404, 422, 429):
+        raise PhoneDeliveryRejected(f'HTTP {response.status_code}')
+    result = response.json()
+    if report_rejection and response.status_code == 200 and isinstance(result, dict):
+        error = result.get('error')
+        if isinstance(error, dict):
+            code = error.get('code')
+            if str(code).upper() in ('0', 'OK'):
+                result = dict(result, error=None)
+            elif code:
+                raise PhoneDeliveryRejected(f'Flashcat {code}')
+    return result
+
+
+def phone_integration_key_override(data: dict) -> str:
+    for alert in data.get('alerts', []):
+        value = alert.get('labels', {}).get('flashcat_phone_integration_key', '')
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def phone_channel_id_override(data: dict) -> str:
+    for alert in data.get('alerts', []):
+        value = alert.get('labels', {}).get('FLASHCAT_CHANNEL_ID', '')
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value).strip()
+    return ''
+
+
+def phone_destination(data, default_channel, default_integration):
+    integration = phone_integration_key_override(data)
+    channel = phone_channel_id_override(data) or ('' if integration else default_channel)
+    return channel, integration or default_integration
+
+
 def _validate_flashcat_response(resp, operation: str, maid: str = None,
                                 incident_id: str = None) -> dict:
     """记录并校验 Flashcat 的通用 ``{request_id, error, data}`` 响应。"""
@@ -368,7 +409,7 @@ def get_channel_grafana_integration_key(app_key: str, channel_id: str, maid: str
     return ""
 
 
-def send_phone_alert(data: dict, integration_key: str, maid: str = None) -> bool:
+def send_phone_alert(data: dict, integration_key: str, maid: str = None, *, report_rejection=False) -> bool:
     """发送电话告警到 Flashcat（Grafana 兼容接口）
 
     将告警数据中所有 severity 标签替换为 Critical 后 POST 到
@@ -405,7 +446,7 @@ def send_phone_alert(data: dict, integration_key: str, maid: str = None) -> bool
     url = f"{FLASHCAT_API_BASE}/event/push/alert/grafana?integration_key={integration_key}"
     try:
         resp = requests.post(url, json=phone_data, timeout=FLASHCAT_API_TIMEOUT, allow_redirects=False)
-        result = resp.json()
+        result = _phone_receipt(resp, report_rejection)
         if (resp.status_code != 200 or not isinstance(result, dict) or result.get("error")
                 or not result.get("request_id") or not isinstance(result.get("data"), dict)):
             logger.error("Flashcat 未确认接收电话事件: maid=%s status=%s", maid, resp.status_code)
@@ -417,7 +458,8 @@ def send_phone_alert(data: dict, integration_key: str, maid: str = None) -> bool
         return False
 
 
-def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str = None) -> str:
+def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str = None, *,
+                          report_rejection=False) -> str:
     """创建 Flashcat incident 以触发电话告警
 
     通过 incident/create API 创建一个 Critical 级别的 incident，
@@ -457,23 +499,32 @@ def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str =
 
     url = f"{FLASHCAT_API_BASE}/incident/create?app_key={app_key}"
     try:
-        resp = requests.post(url, json=payload, timeout=FLASHCAT_API_TIMEOUT)
+        resp = requests.post(url, json=payload, timeout=FLASHCAT_API_TIMEOUT, allow_redirects=not report_rejection)
+        result = _phone_receipt(resp, report_rejection)
         resp.raise_for_status()
-        result = resp.json()
+        if report_rejection and (not 200 <= resp.status_code < 300 or result.get('error')):
+            return ""
         incident_id = result.get("data", {}).get("incident_id", "")
+        if report_rejection and (isinstance(incident_id, bool) or not isinstance(incident_id, (str, int))):
+            return ""
         if incident_id:
             logger.info(
                 "Flashcat incident 创建成功: maid=%s incident_id=%s title=%s",
                 maid, incident_id, alertname
             )
-            return incident_id
+            return str(incident_id) if report_rejection else incident_id
         else:
             logger.error(
                 "Flashcat incident 创建失败: maid=%s 响应中无 incident_id body=%s",
                 maid, resp.text[:200]
             )
             return ""
+    except PhoneDeliveryRejected:
+        raise
     except Exception as e:
+        if report_rejection:
+            logger.error("Flashcat incident 回执不确定: maid=%s error_type=%s", maid, type(e).__name__)
+            return ""
         body = ""
         if hasattr(e, "response") and e.response is not None:
             body = e.response.text[:500]

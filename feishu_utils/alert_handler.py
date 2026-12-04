@@ -24,6 +24,7 @@ from config.constants import (
     RESOLVED_DEDUP_TTL,
 )
 from utils.bounded_cache import BoundedTTLCache
+from feishu_utils import ttft_phone
 from utils.alert_trace import traced_request, traced_route, route_maid, set_maid, contextual_target, diagnostic_json, route_context
 
 # ── 告警去重缓存（基于 fingerprint+status 哈希）──
@@ -87,26 +88,6 @@ def _night_phone_degradation_reason(data: dict, group_id: str) -> str | None:
     if count <= 3:
         return f'北京时间 00:00–08:00 夜间第 {count} 次电话告警，已降级为 P0；第 4 次起电话通知'
     return None
-
-
-def _phone_integration_key_override(data: dict) -> str:
-    """取当前实例的非空配置；未声明时沿用全局默认值。"""
-    for alert in data.get('alerts', []):
-        value = alert.get('labels', {}).get('flashcat_phone_integration_key', '')
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ''
-
-
-def _phone_channel_id_override(data: dict) -> str:
-    """告警 label 中的大写 FLASHCAT_CHANNEL_ID 优先于环境配置。"""
-    for alert in data.get('alerts', []):
-        value = alert.get('labels', {}).get('FLASHCAT_CHANNEL_ID', '')
-        if isinstance(value, (str, int)) and not isinstance(value, bool):
-            value = str(value).strip()
-            if value:
-                return value
-    return ''
 
 
 def _make_dedup_key(data: dict) -> str:
@@ -236,6 +217,9 @@ def _evict_dedup(key: str, cache: BoundedTTLCache = None, lock: threading.Lock =
     cache.pop(key, None)
 from alerts_format.flashcat_utils import (
     get_oncall_open_ids,
+    phone_integration_key_override as _phone_integration_key_override,
+    phone_channel_id_override as _phone_channel_id_override,
+    phone_destination,
     send_phone_alert,
     get_channel_grafana_integration_key,
     create_phone_incident,
@@ -436,6 +420,10 @@ def process_alert_request(data, feishu_client):
                 "data": all_responses,
                 "summary": {"total": all_total, "success": success_count, "failed": all_failed}
             }, 500 if all_routes_failed else 200
+
+        # 恢复一到即暂停电话，包括重复 webhook 和原 P0 卡更新失败的情况。
+        if _is_all_resolved(data) and ttft_phone.matches(data):
+            ttft_phone.record_recovery(data)
 
         # 先确定目标群和 MAID，使筛选、去重和查询日志也能按 MAID 检索。
         configs = _find_alert_configs(data)
@@ -1063,6 +1051,7 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
         content = None
 
     if message_id:
+        sent_at = time.time()
         logger.info(
             "alert message sent: maid=%s message_id=%s group_id=%s severity=%s incident_id=%s",
             maid, message_id, group_id, alert_severity, incident_id
@@ -1073,6 +1062,12 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
             # 保存原始卡片 JSON，供认领更新和自定义时间选择后恢复卡片使用。
             if content:
                 save_card_content(maid, content)
+        if alert_severity == 'p0' and not is_phone_alert and ttft_phone.matches(data):
+            try:
+                ttft_phone.record_p0(data, config_row, maid, message_id, sent_at)
+            except Exception:
+                # 飞书已确认送达，不能因为登记电话观察失败而重发 P0 卡片。
+                logger.exception('event=ttft_phone.arm_failed maid=%s message_id=%s', maid, message_id)
         return {
             'alert_id': config_row.get('alert_id'),
             'group_id': group_id,
@@ -1137,11 +1132,9 @@ def _create_phone_incident(data: dict, maid: str) -> str:
         str: 创建成功返回 incident_id，失败返回 None
     """
     app_key = Config.FLASHCAT_APP_KEY
-    integration_key_override = _phone_integration_key_override(data)
-    integration_key = integration_key_override or Config.FLASHCAT_PHONE_INTEGRATION_KEY
     # 显式 channel label 最优先；仅指定 webhook key 时绕过全局 channel。
-    channel_id = (_phone_channel_id_override(data)
-                  or ('' if integration_key_override else Config.FLASHCAT_CHANNEL_ID))
+    channel_id, integration_key = phone_destination(
+        data, Config.FLASHCAT_CHANNEL_ID, Config.FLASHCAT_PHONE_INTEGRATION_KEY)
 
     if not app_key:
         logger.error("Flashcat incident creation skipped because app key is missing: maid=%s", maid)
@@ -1153,7 +1146,7 @@ def _create_phone_incident(data: dict, maid: str) -> str:
         if not incident_id:
             logger.error("Flashcat incident/create failed, trying Event API fallback: maid=%s", maid)
     else:
-        logger.info("Using phone Event API: maid=%s label_override=%s", maid, bool(integration_key_override))
+        logger.info("Using phone Event API: maid=%s", maid)
     if incident_id:
         logger.info("Flashcat incident created: maid=%s incident_id=%s", maid, incident_id)
         # 将 incident_id 入库，供后续认领按钮使用
