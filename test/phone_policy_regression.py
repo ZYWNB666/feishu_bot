@@ -194,6 +194,51 @@ class PhonePolicyTests(unittest.TestCase):
             self.assertEqual(event.call_args.args[2], 'custom-key')
             self.assertEqual(legacy.call_args.args[1], 'custom-key')
 
+    def test_direct_route_assigns_flashcat_oncall_and_saves_incident(self):
+        self.at(12)
+        for route_schedule, expected_schedule in ((None, 42), ('73', 73)):
+            with self.subTest(route_schedule=route_schedule), ExitStack() as stack:
+                def mock(name, **kwargs):
+                    return stack.enter_context(patch.object(handler, name, **kwargs))
+
+                mock('alert_data_api', return_value=(['severity: phone'], ['phone'], 'maid', {}))
+                mock('_get_oncall_mentioned_users', return_value=[])
+                mock('probe_flashcat_api', return_value=(True, ''))
+                mock('update_message_id')
+                mock('save_card_content')
+                save_incident = mock('update_incident_id')
+                card = mock('build_biz_firing_card', return_value='{}')
+                stack.enter_context(patch.multiple(handler.Config, FLASHCAT_APP_KEY='app',
+                                                  FLASHCAT_CHANNEL_ID='123',
+                                                  FLASHCAT_SCHEDULE_ID='42',
+                                                  FLASHCAT_PHONE_INTEGRATION_KEY='default-key'))
+                oncall = stack.enter_context(patch.object(flashcat_utils, 'get_oncall_person_ids',
+                                                          return_value=[91, 92, 91, 0, True]))
+                response = Mock(status_code=200)
+                response.json.return_value = {'data': {'incident_id': 'incident'}}
+                post = stack.enter_context(patch.object(flashcat_utils.requests, 'post', return_value=response))
+
+                route = dict(self.route, flashcat_schedule_id=route_schedule)
+                handler._process_single_alert_config(self.data, route, 'DatabaseDown', Mock())
+
+                oncall.assert_called_once_with('app', expected_schedule, maid='maid')
+                post.assert_called_once()
+                self.assertEqual(post.call_args.args[0],
+                                 f'{flashcat_utils.FLASHCAT_API_BASE}/incident/create?app_key=app')
+                self.assertEqual(post.call_args.kwargs['json']['assigned_to'],
+                                 {'type': 'assign', 'person_ids': [91, 92]})
+                save_incident.assert_called_once_with('maid', 'incident')
+                self.assertEqual(card.call_args.args[1], 'phone')
+
+    def test_direct_create_with_no_assignees_does_not_post(self):
+        with patch.object(flashcat_utils, 'get_oncall_person_ids', return_value=[]), \
+             patch.object(flashcat_utils.requests, 'post') as post:
+            self.assertFalse(flashcat_utils.create_phone_incident(self.data, 'app', '42', schedule_id='73'))
+            with self.assertRaises(flashcat_utils.PhoneDeliveryRejected):
+                flashcat_utils.create_phone_incident(self.data, 'app', '42', schedule_id='73',
+                                                     report_rejection=True)
+        post.assert_not_called()
+
     def test_routes_use_their_own_channels_and_report_delivery_failures(self):
         self.at(12)
         self.data['alerts'][0]['labels'].update(FLASHCAT_CHANNEL_ID='999',
@@ -286,7 +331,7 @@ class PhonePolicyTests(unittest.TestCase):
                 event = stack.enter_context(patch.object(handler, 'create_phone_incident_from_event'))
                 update = stack.enter_context(patch.object(handler, 'update_incident_id'))
                 self.assertEqual(handler._create_phone_incident(self.data, 'maid'), 'incident')
-                direct.assert_called_once_with(self.data, 'app', '5502714125895', maid='maid')
+                direct.assert_called_once_with(self.data, 'app', '5502714125895', maid='maid', schedule_id=None)
                 event.assert_not_called()
                 update.assert_called_once_with('maid', 'incident')
 

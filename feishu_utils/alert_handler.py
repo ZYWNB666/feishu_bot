@@ -916,7 +916,7 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
                 elif not send_phone_alert(data, key, maid=maid):
                     phone_degradation_reason = f"通道 {route_channel} 的电话事件未确认接收，已降级为 P0"
             else:
-                incident_id = _create_phone_incident(data, maid)
+                incident_id = _create_phone_incident(data, maid, schedule_id=config_row.get('flashcat_schedule_id'))
         if phone_degradation_reason:
             alert_severity = "p0"
             alerts = ['severity: p0' if line.startswith('severity: ') else line for line in alerts]
@@ -1118,11 +1118,11 @@ def _get_oncall_mentioned_users(config_row: dict, maid: str = None) -> list:
     return get_oncall_open_ids(app_key, schedule_id, maid=maid)
 
 
-def _create_phone_incident(data: dict, maid: str) -> str:
+def _create_phone_incident(data: dict, maid: str, *, schedule_id=None) -> str:
     """创建 Flashcat incident 以触发电话告警，并将 incident_id 入库
 
-    通过 incident/create API 创建 Critical 级别 incident，Flashcat 会根据
-    channel 通知策略触发电话通知。创建成功后将 incident_id 写入 alert_data 表。
+    通过 incident/create 创建 Critical 故障并分派给当前值班人，
+    创建成功后将 incident_id 写入 alert_data 表。
 
     Args:
         data: 原始告警数据
@@ -1142,7 +1142,7 @@ def _create_phone_incident(data: dict, maid: str) -> str:
 
     incident_id = None
     if channel_id:
-        incident_id = create_phone_incident(data, app_key, channel_id, maid=maid)
+        incident_id = create_phone_incident(data, app_key, channel_id, maid=maid, schedule_id=schedule_id)
         if not incident_id:
             logger.error("Flashcat incident/create failed, trying Event API fallback: maid=%s", maid)
     else:
@@ -1162,14 +1162,11 @@ def _create_phone_incident(data: dict, maid: str) -> str:
             return incident_id
 
         logger.error("📞 Flashcat Event API 未拿到 incident_id，回退到旧接口: maid=%s", maid)
-        # 回退到旧接口，至少保证电话通知仍然触发。
+        # 回退到兼容接口，由 Flashcat 根据故障分派策略处理。
         if integration_key:
             def _do_send_fallback():
-                result = send_phone_alert(data, integration_key, maid=maid)
-                if result:
-                    logger.info("📞 电话告警（回退旧接口）已成功触发: maid=%s", maid)
-                else:
-                    logger.error("📞 电话告警（回退旧接口）触发失败: maid=%s", maid)
+                if not send_phone_alert(data, integration_key, maid=maid):
+                    logger.error("Flashcat 回退接口未确认接收电话事件: maid=%s", maid)
             t = threading.Thread(target=contextual_target(_do_send_fallback), daemon=True)
             t.start()
         return None

@@ -330,10 +330,12 @@ class PhoneEpisodeTests(unittest.TestCase):
 class FlashcatReceiptTests(unittest.TestCase):
     def test_known_rejection_and_unknown_delivery_are_distinct_for_both_transports(self):
         data = {'alerts': [{'labels': {'alertname': 'TTFT'}}]}
-        for call in (lambda: phone.flashcat.create_phone_incident(data, 'app', '42', report_rejection=True),
+        for call in (lambda: phone.flashcat.create_phone_incident(data, 'app', '42', schedule_id='73',
+                                                                  report_rejection=True),
                      lambda: phone.flashcat.send_phone_alert(data, 'integration', report_rejection=True)):
             response = MagicMock(status_code=429)
-            with patch.object(phone.flashcat.requests, 'post', return_value=response):
+            with patch.object(phone.flashcat, 'get_oncall_person_ids', return_value=[91]), \
+                 patch.object(phone.flashcat.requests, 'post', return_value=response):
                 with self.assertRaises(phone.flashcat.PhoneDeliveryRejected):
                     call()
                 response.status_code = 200

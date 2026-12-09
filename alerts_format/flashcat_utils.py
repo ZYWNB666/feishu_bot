@@ -13,6 +13,7 @@ import time
 import logging
 import requests
 
+from config.config import Config
 from config.constants import (
     FLASHCAT_API_TIMEOUT,
     FLASHCAT_PROBE_TIMEOUT,
@@ -309,7 +310,7 @@ def get_oncall_person_ids(app_key: str, schedule_id: int, maid: str = None) -> l
         logger.info("Flashcat oncall person_ids: maid=%s person_ids=%s", maid, person_ids)
         return person_ids
     except Exception as e:
-        logger.error("获取 Flashcat oncall person_ids 失败: maid=%s error=%s", maid, e)
+        logger.error("获取 Flashcat oncall person_ids 失败: maid=%s error_type=%s", maid, type(e).__name__)
         return []
 
 
@@ -459,16 +460,16 @@ def send_phone_alert(data: dict, integration_key: str, maid: str = None, *, repo
 
 
 def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str = None, *,
-                          report_rejection=False) -> str:
+                          schedule_id=None, report_rejection=False) -> str:
     """创建 Flashcat incident 以触发电话告警
 
-    通过 incident/create API 创建一个 Critical 级别的 incident，
-    Flashcat 会根据 channel 的通知策略触发电话通知。
+    通过 incident/create API 创建 Critical 故障，指派给当前 Flashcat 值班人。
 
     Args:
         data: 原始告警数据（Grafana/Alertmanager webhook 格式）
         app_key: Flashcat API key
         channel_id: Flashcat channel_id（字符串或整数）
+        schedule_id: 路由排班 ID，未指定时使用全局默认排班
 
     Returns:
         str: 创建成功返回 incident_id，失败返回空字符串
@@ -490,11 +491,27 @@ def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str =
         logger.error("FLASHCAT_CHANNEL_ID 不是有效数字: maid=%s channel_id=%s", maid, channel_id)
         return ""
 
+    schedule_id = schedule_id or Config.FLASHCAT_SCHEDULE_ID
+    try:
+        schedule_id = int(schedule_id)
+    except (TypeError, ValueError):
+        schedule_id = 0
+    oncall = get_oncall_person_ids(app_key, schedule_id, maid=maid) if schedule_id > 0 else []
+    person_ids = list(dict.fromkeys(person_id for person_id in oncall
+                                   if type(person_id) is int and person_id > 0))
+    if not person_ids:
+        logger.warning("Flashcat 无可用值班人，跳过创建故障: maid=%s channel_id=%s schedule_id=%s",
+                       maid, channel_id_int, schedule_id)
+        if report_rejection:
+            raise PhoneDeliveryRejected("no Flashcat assignees")
+        return ""
+
     payload = {
         "incident_severity": "Critical",
         "title": alertname,
         "description": description,
         "channel_id": channel_id_int,
+        "assigned_to": {"type": "assign", "person_ids": person_ids},
     }
 
     url = f"{FLASHCAT_API_BASE}/incident/create?app_key={app_key}"
@@ -525,10 +542,9 @@ def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str =
         if report_rejection:
             logger.error("Flashcat incident 回执不确定: maid=%s error_type=%s", maid, type(e).__name__)
             return ""
-        body = ""
-        if hasattr(e, "response") and e.response is not None:
-            body = e.response.text[:500]
-        logger.error("创建 Flashcat incident 失败: maid=%s error=%s body=%s", maid, e, body)
+        response = getattr(e, "response", None)
+        logger.error("创建 Flashcat incident 失败: maid=%s status=%s error_type=%s",
+                     maid, getattr(response, "status_code", None), type(e).__name__)
         return ""
 
 

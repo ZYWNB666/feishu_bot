@@ -230,9 +230,10 @@ labels:
   FLASHCAT_CHANNEL_ID: "5502714125895"
 ```
 
-告警 label 的非空值优先于环境变量 `FLASHCAT_CHANNEL_ID`；未声明、空字符串或
-纯空白时使用全局配置。不同 channel 的实例分开发送，避免聚合或去重时串用渠道。
-渠道创建失败时仍沿用原来的 Event API 回退流程。
+告警 label 的非空值优先于环境变量 `FLASHCAT_CHANNEL_ID`。不同 channel 的实例分开发送，
+避免聚合或去重时串用渠道。直接创建故障时，使用路由的 `flashcat_schedule_id` 或全局
+`FLASHCAT_SCHEDULE_ID` 查询当前值班人，并将 Flashcat 人员 ID 写入 `assigned_to.person_ids`。
+没有有效值班人或创建失败时，走现有 webhook 回退流程。
 
 也可以在 `labels` 中声明电话 webhook 的 integration_key：
 
@@ -246,8 +247,9 @@ labels:
 `flashcat_phone_integration_key` 用于失败后的 webhook 回退。
 仅声明非空 integration key label 时，优先使用指定 key 的 Flashcat Event API，
 即使已配置全局 `FLASHCAT_CHANNEL_ID` 也会使用该 webhook；旧接口回退同样使用此 key。
-未声明、空字符串或纯空白时，保持原来的全局 channel 优先及
-`FLASHCAT_PHONE_INTEGRATION_KEY` 默认回退行为。不同 key 的实例分开聚合通知。
+未声明、空字符串或纯空白时，使用全局 channel 及
+`FLASHCAT_PHONE_INTEGRATION_KEY` 回退配置。不同 key 的实例分开聚合通知。
+路由已配置专属电话协作空间时，优先使用该空间的 Grafana 集成。
 
 ### 趋势告警：按标签或全局启用
 
