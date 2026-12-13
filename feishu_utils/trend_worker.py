@@ -212,19 +212,24 @@ def _process_pending_state(key, feishu_client, current, data):
 
 
 def start_trend_worker(feishu_client):
-    # 复用原有唯一复查线程；运行时新增策略也能在缓存刷新后生效。
-    def loop():
+    # 避免批量趋势查询拖延电话确认，跨线程/进程互斥由电话事件的数据库行锁负责。
+    def phones():
         while True:
             try:
                 ttft_phone.run_due(feishu_client)
             except Exception:
                 logger.exception('event=ttft_phone.recheck_failed')
+            time.sleep(5)
+
+    def loop():
+        while True:
             try:
                 run_pending_once(feishu_client)
             except Exception:
                 logger.exception("趋势告警复查循环失败")
             time.sleep(TREND_CHECK_SECONDS)
 
+    threading.Thread(target=phones, name='ttft-phone-worker', daemon=True).start()
     thread = threading.Thread(target=loop, name='trend-alert-worker', daemon=True)
     thread.start()
     logger.info("趋势告警复查线程已启动，间隔 %s 秒", TREND_CHECK_SECONDS)

@@ -49,7 +49,9 @@ class Config:
     # 指标趋势告警试点。凭据只从运行环境读取，不写入代码或数据库。
     TREND_GATE_ENABLED = os.getenv("TREND_GATE_ENABLED", "false").lower() == "true"
     TREND_IMPACT_ENABLED = os.getenv("TREND_IMPACT_ENABLED", "false").lower() == "true"
-    HY4_TTFT_PHONE_ENABLED = os.getenv("HY4_TTFT_PHONE_ENABLED", "true").lower() == "true"
+    TTFT_PHONE_ENABLED = os.getenv("TTFT_PHONE_ENABLED", os.getenv("HY4_TTFT_PHONE_ENABLED", "true")).lower() == "true"
+    TTFT_PHONE_DRY_RUN = os.getenv("TTFT_PHONE_DRY_RUN", "false").lower() == "true"
+    TTFT_VM_DATASOURCE_UID = os.getenv("TTFT_VM_DATASOURCE_UID", "ffw4ck8mtd88we")
     TREND_RULE_UID = os.getenv("TREND_RULE_UID", "tfk3tpot5p0e3f")
     TREND_GATE_MODE = TREND_GATE_MODE
     TREND_LABEL_MATCHERS = TREND_LABEL_MATCHERS

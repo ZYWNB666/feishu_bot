@@ -1,176 +1,232 @@
-"""Hy4 正式版 TTFT P99 从已送达的飞书 P0 升级到电话。所有时间戳均为 UTC 秒。"""
+"""TTFT P0 按实例计时，按租户、模型、端点和电话路由共享一次投递。时间为 UTC 秒。"""
 
+import copy
+import hashlib
 import json
 import logging
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from functools import partial
 
-from alerts_format import flashcat_utils as flashcat
+from alerts_format.flashcat_utils import PhoneDeliveryRejected
 from config.config import Config
 from db.pool import db_cursor
-from feishu_utils import latency_impact, trend_gate
+from feishu_utils import trend_gate, ttft_delivery, ttft_rules
 
 logger = logging.getLogger(__name__)
-
-RULE_UID = 'ag2h88wxmidq8f'
-LABELS = {'model': 'Hy4', 'tenant': 'tenant-baowjhsicyf65', 'ep': 'ep-hy4-ccc3de'}
-KEY = (RULE_UID, LABELS['tenant'], LABELS['ep'])
-GRACE_SECONDS = 300
 RECOVERY_SECONDS = 120
-CHECK_SECONDS = 30
-WINDOW_SECONDS = 120
-MIN_REQUESTS = 300
-MIN_SLOW = 100
-MIN_RATIO = 0.007
-SLOW_BUCKET_MS = 100_000
-
-_where = 'WHERE rule_uid=%s AND tenant=%s AND ep=%s'
-_select = 'SELECT episode FROM alert_ttft_phone_episode ' + _where
+CHECK_SECONDS = ttft_rules.CHECK_SECONDS
+_LEGACY = ('ag2h88wxmidq8f', 'tenant-baowjhsicyf65', 'ep-hy4-ccc3de')
+_WHERE = ' WHERE rule_uid=%s AND tenant=%s AND ep=%s'
+_SELECT = 'SELECT episode FROM alert_ttft_phone_episode' + _WHERE
 
 
 def matches(data):
-    if not Config.HY4_TTFT_PHONE_ENABLED or trend_gate.rule_uid(data) != RULE_UID:
-        return False
-    labels = data['alerts'][0].get('labels') or {}
-    return all(labels.get(k) == v for k, v in LABELS.items())
+    return Config.TTFT_PHONE_ENABLED and ttft_rules.matches(data)
 
 
 def _timestamp(value):
-    if not value or not isinstance(value, str) or value.startswith('0001-'):
+    if not isinstance(value, str) or value.startswith('0001-'):
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-        return parsed.timestamp() if parsed.tzinfo else None
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return dt.timestamp() if dt.tzinfo else None
     except (ValueError, OverflowError):
         return None
 
 
+def _scope(data):
+    # 复用现有主键。一个模型范围一行，行内按真实电话路由分组，恢复时无需再查旧路由。
+    labels = data['alerts'][0]['labels']
+    model, tenant, ep = labels['model'], labels['tenant'], labels.get('ep') or '__all__'
+    if (model, tenant, ep) == ('Hy4', *_LEGACY[1:]):
+        return _LEGACY
+    digest = hashlib.sha256(json.dumps([model, tenant, ep]).encode()).hexdigest()
+    return ('v2:' + digest[:61], tenant, ep)
+
+
+def _source(data):
+    return trend_gate.rule_uid(data) + ':' + data['alerts'][0]['fingerprint']
+
+
+def _member(data, route, maid, message_id, sent_at):
+    return dict(data={k: v for k, v in data.items() if not k.startswith('_')},
+                cards={route['group_id']: dict(maid=maid, message_id=message_id)},
+                group_id=route['group_id'], config_id=route['id'], maid=maid, message_id=message_id,
+                route_id=ttft_delivery.route_id(data, route), first_p0=sent_at, active_since=sent_at,
+                source=_source(data), source_start=_timestamp(data['alerts'][0].get('startsAt')))
+
+
+def _new_group():
+    return dict(id=uuid.uuid4().hex, delivery='ready', members={})
+
+
+def _upgrade(old, cursor):
+    """原位置承接 Hy4 的运行中计时和已拨标记，防止版本切换重拨。"""
+    state = dict(version=2, groups={}, ended={}, replies={}, next_check=None)
+    if not old:
+        return state
+    if 'data' not in old:
+        state['legacy_end'] = old.get('last_end', 0)
+        state['legacy_attempted'] = old.get('delivery') in ('sent', 'unconfirmed')
+        return state
+    cursor.execute('SELECT flashcat_channel_id,flashcat_schedule_id FROM alert_config WHERE id=%s',
+                   (old['config_id'],))
+    row = cursor.fetchone() or (None, None)
+    route = dict(id=old['config_id'], group_id=old['group_id'],
+                 flashcat_channel_id=row[0], flashcat_schedule_id=row[1])
+    member = _member(old['data'], route, old['maid'], old['message_id'], old['first_p0'])
+    member['active_since'] = old['active_since']
+    group = _new_group()
+    group['members'][member['source']] = member
+    group.update(delivery=old['delivery'], evidence=old.get('evidence', '原 Hy4 告警已执行电话升级'))
+    state['groups'][member['route_id']] = group
+    state['next_check'] = 0
+    return state
+
+
 @contextmanager
-def _edit():
-    """行锁覆盖读改写。首次并发投递也通过同一个唯一键串行化。"""
+def _edit(key):
+    # 所有外部请求均在事务外完成。
     with db_cursor() as (conn, cursor):
         cursor.execute('INSERT INTO alert_ttft_phone_episode (rule_uid,tenant,ep,episode) '
-                       'VALUES (%s,%s,%s,JSON_OBJECT()) ON DUPLICATE KEY UPDATE rule_uid=VALUES(rule_uid)', KEY)
-        cursor.execute(_select + ' FOR UPDATE', KEY)
-        stored = json.loads(cursor.fetchone()[0])
-        state = dict(stored)
+                       'VALUES (%s,%s,%s,JSON_OBJECT()) ON DUPLICATE KEY UPDATE rule_uid=VALUES(rule_uid)', key)
+        cursor.execute(_SELECT + ' FOR UPDATE', key)
+        old = json.loads(cursor.fetchone()[0])
+        state = copy.deepcopy(old) if old.get('version') == 2 else _upgrade(old, cursor)
         yield state, cursor
-        if state != stored:
-            cursor.execute('UPDATE alert_ttft_phone_episode SET episode=%s ' + _where,
-                           (json.dumps(state, ensure_ascii=False), *KEY))
+        if state != old:
+            cursor.execute('UPDATE alert_ttft_phone_episode SET episode=%s' + _WHERE,
+                           (json.dumps(state, ensure_ascii=False), *key))
         conn.commit()
+
+
+def _schedule(state, when):
+    if state['next_check'] is None or when < state['next_check']:
+        state['next_check'] = when
+
+
+def _queue(state, group, member, when):
+    # 话题回执独立于电话状态，即使恢复、下轮开始也可以重试旧消息。
+    mid = member['message_id']
+    state['replies'][mid] = dict(message_id=mid, maid=member['maid'], episode=group['id'],
+                                 delivery=group['delivery'], evidence=group['evidence'],
+                                 merged=mid != group.get('trigger'), due=when,
+                                 data={'alerts': [{'labels': {'alertname': member['data']['alerts'][0]['labels'].get('alertname')}}]})
+    _schedule(state, when)
 
 
 def record_p0(data, route, maid, message_id, sent_at, *, restoring=False):
     alert = data['alerts'][0]
     started = _timestamp(alert.get('startsAt'))
-    if alert.get('status') != 'firing' or started is None or not alert.get('fingerprint'):
+    if (not matches(data) or alert.get('status') != 'firing' or started is None
+            or not message_id or not maid or not alert.get('fingerprint')):
         return
-    now = sent_at
-    with _edit() as (state, _):
-        if started <= state.get('last_end', 0) or started < state.get('source_start', 0):
-            return  # 重投的旧 firing 不能重新开启已恢复的电话观察。
-        recovering = state.get('recovering_at')
-        if restoring and 'first_p0' in state and recovering is None:
-            return  # 查旧发送记录期间可能已收到更新的 P0。
-        gap = 0
-        if recovering is not None:
-            # Grafana 的分组投递会延迟。优先使用两次状态转换的源时间判断是否真的连续恢复。
-            gap = (started - state['source_end'] if state.get('source_end') is not None
-                   else now - recovering)
-        if 'first_p0' not in state or gap >= RECOVERY_SECONDS:
-            last_end = state.get('last_end', 0)
-            state.clear()
-            state.update(first_p0=now, active_since=now, last_end=last_end, delivery='ready',
-                         next_check=now + GRACE_SECONDS)
-        elif state['group_id'] != route['group_id']:
-            return  # 本轮由首张 P0 所在群的路由负责拨号。
-        elif recovering is not None:
-            state.pop('recovering_at')
-            state.pop('source_end', None)
-            state['active_since'] = now
-            state['next_check'] = max(state['first_p0'] + GRACE_SECONDS, now)
-        if state.get('message_id') != message_id and state['delivery'] == 'sent':
-            state['next_check'] = now  # 同轮新卡只同步已升级标记。
-        state.update(source_start=started, group_id=route['group_id'], config_id=route['id'],
-                     maid=maid, message_id=message_id,
-                     data={k: v for k, v in data.items() if not k.startswith('_')})
-    logger.info('event=ttft_phone.p0 first_p0=%s message_id=%s', state['first_p0'], message_id)
+    member = _member(data, route, maid, message_id, sent_at)
+    rid, source = member['route_id'], member['source']
+    with _edit(_scope(data)) as (state, _):
+        if started <= state['ended'].get(source, state.get('legacy_end', 0)):
+            return
+        group = state['groups'].get(rid)
+        if group and not group['members'] and started - group['ended_at'] >= RECOVERY_SECONDS:
+            logger.info('event=ttft_phone.closed episode=%s', group['id'])
+            group = None
+        if not group:
+            group = state['groups'][rid] = _new_group()
+            if state.get('legacy_attempted') and started - state['legacy_end'] < RECOVERY_SECONDS:
+                group.update(delivery='unconfirmed', evidence='上一轮 Hy4 已调用，请核对回执')
+        prior = group['members'].get(source)
+        if prior:
+            if started < prior['source_start'] or (restoring and started == prior['source_start']
+                                                   and route['group_id'] in prior['cards']):
+                return
+            if started == prior['source_start']:
+                if prior['cards'].get(route['group_id'], {}).get('message_id') == message_id:
+                    return
+                member['cards'] = {**prior['cards'], **member['cards']}
+                member.update(first_p0=min(prior['first_p0'], sent_at), active_since=prior['active_since'])
+                if prior['group_id'] != route['group_id']:
+                    prior['cards'] = member['cards']
+                    prior['first_p0'] = member['first_p0']
+                    if group['delivery'] not in ('ready', 'simulated'):
+                        _queue(state, group, member, max(time.time(), group.get('reply_after', 0)))
+                    return
+        elif group.get('first'):
+            # 复发时 Grafana 指纹可能改变。只沿用同一规则在防抖期内的首次发送时间。
+            prior = group['first'].get(trend_gate.rule_uid(data))
+            if prior and 0 <= started - prior['ended'] < RECOVERY_SECONDS:
+                member['first_p0'] = prior['first_p0']
+        group['members'][source] = member
+        group.pop('ended_at', None)
+        if group['delivery'] not in ('ready', 'simulated'):
+            _queue(state, group, member, max(time.time(), group.get('reply_after', 0)))
+        _schedule(state, max(member['first_p0'] + ttft_rules.FAST_SECONDS, sent_at))
+        logger.info('event=ttft_phone.%s maid=%s episode=%s rule_uid=%s first_p0=%s',
+                    'merge' if len(group['members']) > 1 else 'register', maid, group['id'],
+                    trend_gate.rule_uid(data), member['first_p0'])
 
 
 def restore_p0(data, route, trend_state):
-    """升级版本或发卡后写状态中断时，从已确认发送的 P0 恢复计时。"""
     sent_at = trend_state.get('last_sent_at')
-    if (not sent_at or trend_state['status'] != 'sent'
-            or trend_gate.state_payload(trend_state).get('_trend_last_notification_severity') != 'p0'):
+    grade = trend_gate.state_payload(trend_state).get('_trend_last_notification_severity')
+    if grade == 'original':
+        grade = data['alerts'][0]['labels'].get('severity')
+    if not sent_at or trend_state['status'] != 'sent' or grade != 'p0':
         return
     maid = (data.get('_route_maids') or {}).get(route['group_id'])
     if not maid:
         return
     with db_cursor() as (_, cursor):
-        cursor.execute('SELECT a.message_id, p.episode FROM alert_data a LEFT JOIN alert_ttft_phone_episode p '
-                       'ON p.rule_uid=%s AND p.tenant=%s AND p.ep=%s WHERE a.id=%s AND a.group_id=%s',
-                       (*KEY, maid, route['group_id']))
+        cursor.execute(_SELECT, _scope(data))
         row = cursor.fetchone()
-    if not row or not row[0]:
-        return
-    state = json.loads(row[1]) if row[1] else {}
-    if 'first_p0' in state and 'recovering_at' not in state:
-        return
-    started = _timestamp(data['alerts'][0].get('startsAt'))
-    if started is not None and started > state.get('last_end', 0):
-        # 旧数据仅能证明最近一次成功发送的时间，不能从 Grafana startsAt 推算首卡。
+        if row:
+            state = json.loads(row[0])
+            rid = ttft_delivery.route_id(data, route)
+            existing = state.get('groups', {}).get(rid, {}).get('members', {}).get(_source(data), {})
+            if route['group_id'] in existing.get('cards', {}):
+                return
+        cursor.execute('SELECT message_id FROM alert_data WHERE id=%s AND group_id=%s', (maid, route['group_id']))
+        row = cursor.fetchone()
+    if row and row[0]:
         record_p0(data, route, maid, row[0], sent_at.replace(tzinfo=timezone.utc).timestamp(), restoring=True)
 
 
 def record_recovery(data, ended_at=None):
-    """恢复先暂停。保留结束时间，防止延迟 webhook 或旧 worker 撤销暂停。"""
-    now = time.time()
     alert = data['alerts'][0]
-    source_end = _timestamp(alert.get('endsAt')) if ended_at is None else None
-    ended = ended_at or source_end
-    with _edit() as (state, _):
-        if ended is None:
-            if (_timestamp(alert.get('startsAt')) or 0) < state.get('source_start', 0):
-                return
-            ended = now
-        if ended < state.get('source_start', 0) or ended <= state.get('last_end', 0):
+    if not alert.get('fingerprint'):
+        return
+    started = _timestamp(alert.get('startsAt'))
+    ended = ended_at or _timestamp(alert.get('endsAt')) or time.time()
+    source = _source(data)
+    with _edit(_scope(data)) as (state, _):
+        if ended <= state['ended'].get(source, 0):
             return
-        state['last_end'] = ended
-        if 'first_p0' in state and 'recovering_at' not in state:
-            state.update(recovering_at=now, source_end=source_end, next_check=None)
-            state.pop('data', None)
-            logger.info('event=ttft_phone.recovery maid=%s end=%s', state['maid'], ended)
+        for group in state['groups'].values():
+            member = group['members'].get(source)
+            if not member:
+                continue
+            if (started is None or started < member['source_start'] or ended < member['source_start']):
+                return
+        state['ended'][source] = ended
+        for group in state['groups'].values():
+            member = group['members'].pop(source, None)
+            if not member:
+                continue
+            group.setdefault('first', {})[trend_gate.rule_uid(data)] = dict(first_p0=member['first_p0'], ended=ended)
+            group['last_end'] = max(ended, group.get('last_end', 0))
+            if not group['members']:
+                group['ended_at'] = group['last_end']
+            logger.info('event=ttft_phone.recovery maid=%s episode=%s remaining=%d',
+                        member['maid'], group['id'], len(group['members']))
+        if not state['replies'] and not any(g['members'] for g in state['groups'].values()):
+            state['next_check'] = None
 
 
-def _impact(now, active_since):
-    """读取相隔 30 秒的两个完整快照。重启后也不会拼接过期或复发前的命中。"""
-    if now - CHECK_SECONDS - latency_impact.SNAPSHOT_LAG_SECONDS < active_since:
-        return None
-    selector = ','.join(f'{k}={json.dumps(v)}' for k, v in LABELS.items())
-    spec = latency_impact.HistogramSpec(
-        0.99, 'magik_model_ttft_ms_bucket', selector, (*LABELS, 'le'), 1000)
-    for evaluation in (now - CHECK_SECONDS, now):
-        window = latency_impact.read_windows(
-            spec, LABELS, evaluation, 1, trend_gate._vm_query, windows=(WINDOW_SECONDS,)
-        )[WINDOW_SECONDS]
-        if SLOW_BUCKET_MS not in window.counts:
-            raise ValueError('TTFT 直方图缺少精确的 100 秒桶')
-        slow = window.total - window.counts[SLOW_BUCKET_MS]
-        severe = window.total >= MIN_REQUESTS and slow >= MIN_SLOW and slow >= window.total * MIN_RATIO
-        logger.info('event=ttft_phone.sample snapshot=%.3f total=%.0f slow=%.0f eligible=%s',
-                    evaluation - latency_impact.SNAPSHOT_LAG_SECONDS, window.total, slow, severe)
-        if not severe:
-            return None
-    return f'最近 2 分钟首响超过 100 秒约 {slow:.0f}/{window.total:.0f} 次（{slow / window.total:.2%}），连续两次达到电话线'
-
-
-def _still_firing(state):
-    """通知分组可能延迟 resolved。拨号前仅接受同一实例当前活跃且未被静默的记录。"""
-    alert = state['data']['alerts'][0]
-    filters = [f'{k}="{v}"' for k, v in LABELS.items()]
+def _still_firing(member):
+    alert = member['data']['alerts'][0]
+    filters = [f'{k}={json.dumps(v, ensure_ascii=False)}' for k, v in alert['labels'].items()
+               if k in ('model', 'tenant', 'ep')]
     alerts = trend_gate._request_json(
         Config.GRAFANA_API_URL.rstrip('/') + '/api/alertmanager/grafana/api/v2/alerts',
         params={'filter': filters},
@@ -178,124 +234,132 @@ def _still_firing(state):
     for current in alerts:
         status = current.get('status') or {}
         if (current.get('fingerprint') == alert['fingerprint']
-                and _timestamp(current.get('startsAt')) == state['source_start']
+                and _timestamp(current.get('startsAt')) == member['source_start']
                 and status.get('state') == 'active'
                 and not status.get('silencedBy') and not status.get('inhibitedBy')):
             return True
     return False
 
 
-def _sender(state, evidence):
-    """路由查找和网络预检都在占用拨号名额前完成。每次升级只选一个发送接口。"""
-    with db_cursor() as (_, cursor):
-        cursor.execute('SELECT flashcat_channel_id FROM alert_config WHERE id=%s AND group_id=%s',
-                       (state['config_id'], state['group_id']))
-        route = cursor.fetchone()
-    if not route or not Config.FLASHCAT_APP_KEY:
-        return None
-    maid = state['maid']
-    if not flashcat.probe_flashcat_api(maid)[0]:
-        return None
-    data = dict(state['data'])
-    alert = dict(data['alerts'][0])
-    annotations = dict(alert.get('annotations') or {})
-    annotations['description'] = (annotations.get('description', '') + '\nTTFT P0 升级电话：' + evidence).strip()
-    alert['annotations'] = annotations
-    data['alerts'] = [alert]
-    if route[0]:
-        integration = flashcat.get_channel_grafana_integration_key(Config.FLASHCAT_APP_KEY, route[0], maid)
-    else:
-        channel, integration = flashcat.phone_destination(
-            data, Config.FLASHCAT_CHANNEL_ID, Config.FLASHCAT_PHONE_INTEGRATION_KEY)
-        if channel:
-            return partial(flashcat.create_phone_incident, data, Config.FLASHCAT_APP_KEY, channel,
-                           maid=maid, report_rejection=True)
-    if integration:
-        return partial(flashcat.send_phone_alert, data, integration, maid=maid, report_rejection=True)
-    return None
-
-
-def _sync_card(feishu_client, state, cursor):
-    """与恢复登记共用行锁，卡片重试只做 PATCH。"""
-    message_id = state['message_id']
-    message = feishu_client.get_message(message_id)
-    content = (message or {}).get('body', {}).get('content')
-    card = json.loads(content) if isinstance(content, str) else content
-    if not card:
-        raise ValueError('飞书原卡片不可读')
-    title = card['header']['title']['content']
-    if title.startswith('✅ 已恢复'):
-        return
-    accepted = state['delivery'] == 'sent'
-    note = ('📞 电话升级已由 Flashcat 接收' if accepted else '📞 电话升级结果待核对，请检查 Flashcat 回执')
-    note += '。' + state['evidence']
-    if accepted:
-        card['header']['title']['content'] = title.removesuffix('[P0]').removesuffix('[Phone]').rstrip() + '  [Phone]'
-    element = {'tag': 'div', 'text': {'tag': 'lark_md', 'content': note}}
-    elements = [e for e in card['elements']
-                if not e.get('text', {}).get('content', '').startswith(('📞 电话升级已由', '📞 电话升级结果待核对'))]
-    changed = card['elements'] != [element, *elements] or card['header']['title']['content'] != title
-    card['elements'] = [element, *elements]
-    content = json.dumps(card, ensure_ascii=False)
-    if changed:
-        feishu_client.patch_message(message_id, content)
-    cursor.execute('UPDATE alert_data SET card_content=%s WHERE id=%s AND message_id=%s',
-                   (content, state['maid'], message_id))
-
-
-def run_due(feishu_client):
-    if not Config.HY4_TTFT_PHONE_ENABLED:
-        return
-    now = time.time()
-    with db_cursor() as (_, cursor):
-        cursor.execute(_select, KEY)
-        row = cursor.fetchone()
-    if not row or (json.loads(row[0]).get('next_check') or float('inf')) > now:
-        return
-    with _edit() as (state, cursor):
-        if (state.get('next_check') or float('inf')) > now:
-            return
-        state['next_check'] = now + CHECK_SECONDS
-        if state['delivery'] != 'ready':
-            try:
-                _sync_card(feishu_client, state, cursor)
-                state['next_check'] = None
-            except Exception:
-                logger.exception('event=ttft_phone.card_retry message_id=%s', state['message_id'])
-            return
-        candidate = dict(state)
-
-    evidence = _impact(now, candidate['active_since'])
-    if not evidence:
-        return
-    send = _sender(candidate, evidence)
-    if not send:
-        logger.error('event=ttft_phone.route_unavailable maid=%s', candidate['maid'])
-        return
-    if not _still_firing(candidate):
-        return
-    with _edit() as (state, _):
-        if (time.time() - now >= CHECK_SECONDS or 'recovering_at' in state or state.get('delivery') != 'ready'
-                or any(state.get(k) != candidate[k] for k in ('first_p0', 'active_since', 'message_id', 'next_check'))):
-            return
-        # 先持久化再 POST。请求超时或进程退出时不能断言对端未拨号。
-        state.update(delivery='unconfirmed', evidence=evidence, next_check=time.time() + 60)
+def _dispatch(key, group, member, decision, now):
+    rid, mid, maid = member['route_id'], member['message_id'], member['maid']
+    dry = Config.TTFT_PHONE_DRY_RUN
+    if not dry:
+        send = ttft_delivery.sender(member, decision.evidence)
+        if not send:
+            logger.error('event=ttft_phone.route_unavailable maid=%s episode=%s', maid, group['id'])
+            return False
+    if not _still_firing(member):
+        logger.info('event=ttft_phone.skip maid=%s episode=%s reason=inactive_or_suppressed', maid, group['id'])
+        return False
+    with _edit(key) as (state, _):
+        current = state['groups'].get(rid)
+        if (not current or current['id'] != group['id'] or current['delivery'] != 'ready'
+                or current['members'].get(member['source']) != member or time.time() - now >= CHECK_SECONDS):
+            return False
+        if dry:
+            current['delivery'] = 'simulated'
+            logger.info('event=ttft_phone.dry_run maid=%s episode=%s reason=%s', maid, group['id'], decision.reason)
+            return True
+        # 单次调用：占位提交后绝不回到 ready。即使进程在 POST 前后退出，也只补发未确认的话题。
+        current.update(delivery='unconfirmed', trigger=mid, evidence=decision.evidence, reply_after=time.time() + 60)
+        for other in current['members'].values():
+            for card in other['cards'].values():
+                _queue(state, current, {**other, **card}, current['reply_after'])
+    logger.info('event=ttft_phone.dispatch maid=%s episode=%s reason=%s', maid, group['id'], decision.reason)
+    receipt = None
     try:
         receipt = send()
         outcome = 'sent' if receipt else 'unconfirmed'
-    except flashcat.PhoneDeliveryRejected as exc:
-        logger.warning('event=ttft_phone.rejected maid=%s reason=%s', candidate['maid'], exc)
-        receipt, outcome = None, 'ready'
+    except PhoneDeliveryRejected:
+        outcome = 'rejected'
     except Exception:
-        logger.exception('event=ttft_phone.unknown_receipt maid=%s', candidate['maid'])
-        receipt, outcome = None, 'unconfirmed'
-    with _edit() as (state, cursor):
-        if state.get('first_p0') != candidate['first_p0']:
-            return
-        state['delivery'] = outcome
+        logger.exception('event=ttft_phone.unknown_receipt maid=%s episode=%s', maid, group['id'])
+        outcome = 'unconfirmed'
+    with _edit(key) as (state, cursor):
+        current = state['groups'][rid]
+        if current['id'] == group['id']:
+            current.update(delivery=outcome, reply_after=0)
+        for item in state['replies'].values():
+            if item['episode'] == group['id']:
+                item.update(delivery=outcome, due=0)
         if isinstance(receipt, str) and receipt:
-            cursor.execute('UPDATE alert_data SET incident_id=%s WHERE id=%s', (receipt, candidate['maid']))
-        if 'recovering_at' not in state:
-            state['next_check'] = time.time() + (CHECK_SECONDS if outcome == 'ready' else 0)
+            cursor.execute('UPDATE alert_data SET incident_id=%s WHERE id=%s', (receipt, maid))
+        _schedule(state, time.time())
     logger.log(logging.INFO if outcome == 'sent' else logging.ERROR,
-               'event=ttft_phone.delivery maid=%s result=%s evidence=%s', candidate['maid'], outcome, evidence)
+               'event=ttft_phone.delivery maid=%s episode=%s result=%s evidence=%s',
+               maid, group['id'], outcome, decision.evidence)
+    return True
+
+
+def _replies(key, client):
+    with _edit(key) as (state, _):
+        now = time.time()
+        pending = [copy.deepcopy(r) for r in state['replies'].values() if r['due'] <= now]
+        for item in pending:
+            state['replies'][item['message_id']]['due'] = now + 60
+        for item in state['replies'].values():
+            _schedule(state, item['due'])
+    for item in pending:
+        try:
+            reply = ttft_delivery.reply(client, item, merged=item['merged'])
+            with _edit(key) as (state, _):
+                state['replies'].pop(item['message_id'], None)
+            logger.info('event=ttft_phone.thread_reply maid=%s episode=%s reply=%s',
+                        item['maid'], item['episode'], reply)
+        except Exception:
+            logger.exception('event=ttft_phone.thread_retry maid=%s episode=%s', item['maid'], item['episode'])
+
+
+def _process(key, client):
+    with _edit(key) as (state, _):
+        now = time.time()
+        if state['next_check'] is None or state['next_check'] > now:
+            return
+        groups = copy.deepcopy(state['groups'])
+        state['next_check'] = now + CHECK_SECONDS if any(g['members'] for g in groups.values()) else None
+        for group in groups.values():
+            if group['delivery'] == 'ready':
+                for member in group['members'].values():
+                    for delay in {ttft_rules.FAST_SECONDS, *(p[0] for p in ttft_rules.POLICIES.values())}:
+                        deadline = member['first_p0'] + delay
+                        if deadline > now:
+                            _schedule(state, deadline)
+        if state['replies']:
+            _schedule(state, now + 60)
+    for group in groups.values():
+        for member in sorted(group['members'].values(), key=lambda m: m['first_p0']):
+            try:
+                data = member['data']
+                now = time.time()
+                if group['delivery'] != 'ready':
+                    if ttft_rules.confirmed_normal(data):
+                        record_recovery(data, ended_at=now)
+                    continue
+                decision = ttft_rules.evaluate(data, member['first_p0'], now, member['active_since'])
+                logger.info('event=ttft_phone.evaluate maid=%s episode=%s rule_uid=%s elapsed=%d reason=%s',
+                            member['maid'], group['id'], trend_gate.rule_uid(data),
+                            now - member['first_p0'], decision.reason)
+                if decision.recovered:
+                    record_recovery(data, ended_at=now)
+                elif decision.eligible and _dispatch(key, group, member, decision, now):
+                    break
+            except Exception:
+                logger.exception('event=ttft_phone.recheck_failed maid=%s episode=%s', member['maid'], group['id'])
+    _replies(key, client)
+
+
+def run_due(feishu_client):
+    if not Config.TTFT_PHONE_ENABLED:
+        return
+    ttft_rules.refresh_catalog()
+    with db_cursor() as (_, cursor):
+        cursor.execute("SELECT rule_uid,tenant,ep FROM alert_ttft_phone_episode "
+                       "WHERE CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(episode, '$.next_check')), 'null') "
+                       "AS DECIMAL(20,3)) <= %s", (time.time(),))
+        keys = cursor.fetchall()
+    for key in keys:
+        try:
+            _process(key, feishu_client)
+        except Exception:
+            logger.exception('event=ttft_phone.scope_failed scope=%s', key[0])

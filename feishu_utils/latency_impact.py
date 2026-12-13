@@ -55,16 +55,53 @@ class HistogramWindow:
                 (self.total - self.counts[max(lower)]) / self.total)
 
 
-def parse_histogram(expression, labels):
-    expression = re.sub(r'\s*>=\s*0\s*$', '', expression).strip()
+_STRING = r'"(?:\\.|[^"\\])*"'
+_SELECTOR = r'\{(?P<selector>(?:[^"{}]|"(?:\\.|[^"\\])*")*)\}'
+
+
+def _compact(expression):
+    # 比较同一规则的两个分支，保留标签值中的空白与转义。
+    return re.sub(_STRING + r'|\s+', lambda m: '' if m[0].isspace() else m[0], expression)
+
+
+def _validate_guard(left, guard, histogram, groups):
+    """仅识别不改变左侧数值、维度及单位的同源流量/预警上界过滤。"""
+    dimensions = sorted(name for name in groups if name != 'le')
+
+    def matches(names):
+        return sorted(name.strip() for name in names.split(',')) == dimensions
+
+    if not matches(guard['on']):
+        raise ValueError('延迟过滤条件与聚合维度不一致')
+    right = guard.string[guard.end():].strip()
+    # Kimi/Flash 的 P99 预警排除已进入严重区间的同一分位数。
+    upper = re.fullmatch(r'(.+?)\s*<=\s*\d+(?:\.\d+)?\s*\)', right, re.S)
+    if upper and _compact(upper[1]) == _compact(left):
+        return
+    count = re.fullmatch(
+        r'sum\s+by\s*\((?P<groups>[\w,\s]+)\)\s*\(\s*increase\(\s*'
+        r'(?P<metric>magik_model_(?:ttft|tpot)_ms_count)' + _SELECTOR +
+        r'\[(?P<window>\d+[smhdw])\]\s*\)\s*\)\s*>=?\s*\d+(?:\.\d+)?\s*\)', right)
+    if not (count and matches(count['groups'])
+            and count['metric'] == histogram['metric'].removesuffix('_bucket') + '_count'
+            and count['window'] == histogram['window']
+            and _compact(count['selector']) == _compact(histogram['selector'])):
+        raise ValueError('不支持此延迟过滤条件')
+
+
+def parse_histogram(expression, labels, *, allow_max=False):
+    # 主序列仍查询完整 Grafana PromQL。只在提取桶定义时分离过滤条件，跳过字符串内的关键字。
+    guard = next((m for m in re.finditer(_STRING + r'|\band\s+on\s*\((?P<on>[\w,\s]+)\)\s*\(', expression)
+                  if m['on']), None)
+    left = expression[:guard.start()] if guard else expression
+    expression = re.sub(r'\s*>=\s*0\s*$', '', left).strip()
     if expression.startswith('(') and expression.endswith(')'):
-        expression = expression[1:-1].strip()
+        expression = re.sub(r'\s*>=\s*0\s*$', '', expression[1:-1]).strip()
     match = re.fullmatch(
-        r'histogram_quantile\(\s*(?P<q>0?\.\d+)\s*,\s*'
+        r'histogram_quantile\(\s*(?P<q>0?\.\d+|1(?:\.0+)?)\s*,\s*'
         r'sum\s+by\s*\((?P<groups>[\w,\s]+)\)\s*\(\s*rate\(\s*'
-        r'(?P<metric>magik_model_(?:ttft|tpot)_ms_bucket)'
-        r'\{(?P<selector>(?:[^"{}]|"(?:\\.|[^"\\])*")*)\}'
-        r'\[\d+[smhdw]\]\s*\)\s*\)\s*\)\s*'
+        r'(?P<metric>magik_model_(?:ttft|tpot)_ms_bucket)' + _SELECTOR +
+        r'\[(?P<window>\d+[smhdw])\]\s*\)\s*\)\s*\)\s*'
         r'(?:/\s*(?P<divisor>1000(?:\.0+)?|1(?:\.0+)?))?', expression)
     if not match:
         raise ValueError('不支持此延迟表达式或单位转换')
@@ -75,8 +112,10 @@ def parse_histogram(expression, labels):
             or not all(key in groups for key in dimensions)):
         raise ValueError('延迟聚合维度无法唯一匹配告警')
     quantile = float(match['q'])
-    if not 0 < quantile < 1:
+    if not (0 < quantile < 1 or (allow_max and quantile == 1)):
         raise ValueError('延迟分位数无效')
+    if guard:
+        _validate_guard(left, guard, match, groups)
     return HistogramSpec(quantile, match['metric'], match['selector'], groups,
                          float(match['divisor'] or 1))
 

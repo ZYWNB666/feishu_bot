@@ -695,30 +695,13 @@ def _latency_decision(decision, expression, labels, threshold, recovery, policy,
 
 def _short_window_recovered(expression, labels, recovery_threshold, policy, now):
     """仅对可识别的延迟 histogram 确认恢复；不推断未完成请求的状态。"""
-    expression = re.sub(r'\s*>=\s*0\s*$', '', expression).strip()
-    if expression.startswith('(') and expression.endswith(')'):
-        expression = expression[1:-1].strip()
-    match = re.fullmatch(
-        r'histogram_quantile\(\s*(?:0?\.\d+|1(?:\.0+)?)\s*,\s*'
-        r'sum\s+by\s*\((?P<groups>[\w,\s]+)\)\s*\(\s*rate\(\s*'
-        r'(?P<metric>magik_model_(?:ttft|tpot)_ms_bucket)'
-        r'\{(?P<selector>(?:[^"{}]|"(?:\\.|[^"\\])*")*)\}'
-        r'\[\d+[smhdw]\]\s*\)\s*\)\s*\)\s*'
-        r'(?:/\s*(?P<divisor>1000(?:\.0+)?|1(?:\.0+)?))?', expression)
-    if not match:
-        raise ValueError('短窗口不支持此指标表达式或单位转换')
-    groups = [name.strip() for name in match['groups'].split(',')]
-    if ('le' not in groups or any(not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', name)
-                                  for name in groups)):
-        raise ValueError('histogram 聚合维度无效')
+    spec = latency_impact.parse_histogram(expression, labels, allow_max=True)
     dimensions = {key: labels[key] for key in ('tenant', 'model', 'ep') if labels.get(key)}
-    if not dimensions or not all(key in groups for key in dimensions):
-        raise ValueError('短窗口无法匹配告警维度')
-    raw_threshold = recovery_threshold * float(match['divisor'] or 1)
+    raw_threshold = recovery_threshold * spec.divisor
     if not math.isfinite(raw_threshold) or raw_threshold <= 0:
         raise ValueError('短窗口恢复阈值无效')
-    metric = match['metric'] + '{' + match['selector'] + '}'
-    grouping = ','.join(groups)
+    metric = spec.source
+    grouping = ','.join(spec.groups)
     # 过滤原始样本超过 45 秒未更新的桶，避免把旧观测当成实时恢复。
     query = (f'sum by({grouping})(increase({metric}[{HIGHER_RISE_WINDOW_SECONDS}s])) '
              f'and (min by({grouping})(timestamp({metric})) >= {now - 45})')
@@ -750,7 +733,7 @@ def _short_window_recovered(expression, labels, recovery_threshold, policy, now)
     recovered = slow_count <= 1e-6
     logger.info('event=trend.short_window window_seconds=%s metric=%s raw_recovery_threshold=%s '
                 'bucket_boundary=%s observations=%s slow_observations=%s recovered=%s',
-                HIGHER_RISE_WINDOW_SECONDS, match['metric'], raw_threshold, boundary,
+                HIGHER_RISE_WINDOW_SECONDS, spec.metric, raw_threshold, boundary,
                 total, slow_count, recovered)
     return recovered
 

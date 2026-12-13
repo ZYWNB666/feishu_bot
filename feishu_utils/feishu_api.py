@@ -135,7 +135,7 @@ class FeishuApiClient:
             logger.warning("获取 bot open_id 失败: %s", e)
         return self._bot_open_id
 
-    def reply_message(self, message_id, msg_type, content, reply_in_thread: bool = False):
+    def reply_message(self, message_id, msg_type, content, reply_in_thread: bool = False, *, uuid=None):
         """
         回复消息
 
@@ -144,6 +144,7 @@ class FeishuApiClient:
             msg_type: 消息类型 (text, post, image, interactive等)
             content: 消息内容（JSON字符串格式）
             reply_in_thread: True 时在消息话题中回复，而非引用回复
+            uuid: 同一条回复重试时复用，用于飞书服务端去重
         """
         self._authorize_tenant_access_token()
 
@@ -157,6 +158,8 @@ class FeishuApiClient:
             "msg_type": msg_type,
             "reply_in_thread": reply_in_thread,
         }
+        if uuid:
+            req_body["uuid"] = uuid
 
         logger.info("回复消息: message_id=%s, msg_type=%s, reply_in_thread=%s",
                     message_id, msg_type, reply_in_thread)

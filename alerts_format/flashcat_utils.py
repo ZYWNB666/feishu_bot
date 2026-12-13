@@ -31,7 +31,7 @@ class FlashcatResponseError(RuntimeError):
 
 
 class PhoneDeliveryRejected(RuntimeError):
-    """服务端明确拒绝了本次拨号请求，后续可以重新核对指标再试。"""
+    """本次拨号被明确拒绝。调用方负责决定重试策略。"""
 
 
 def _phone_receipt(response, report_rejection):
@@ -459,8 +459,18 @@ def send_phone_alert(data: dict, integration_key: str, maid: str = None, *, repo
         return False
 
 
+def phone_assignees(app_key, schedule_id=None, maid=None) -> list:
+    """预检时确定直接指派对象，避免登记拨号后才发现排班为空。"""
+    try:
+        schedule_id = int(schedule_id or Config.FLASHCAT_SCHEDULE_ID)
+    except (TypeError, ValueError):
+        return []
+    oncall = get_oncall_person_ids(app_key, schedule_id, maid=maid) if schedule_id > 0 else []
+    return list(dict.fromkeys(pid for pid in oncall if type(pid) is int and pid > 0))
+
+
 def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str = None, *,
-                          schedule_id=None, report_rejection=False) -> str:
+                          schedule_id=None, report_rejection=False, preflight_assignees=None) -> str:
     """创建 Flashcat incident 以触发电话告警
 
     通过 incident/create API 创建 Critical 故障，指派给当前 Flashcat 值班人。
@@ -470,6 +480,7 @@ def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str =
         app_key: Flashcat API key
         channel_id: Flashcat channel_id（字符串或整数）
         schedule_id: 路由排班 ID，未指定时使用全局默认排班
+        preflight_assignees: 已经 phone_assignees 确认的本次拨号对象
 
     Returns:
         str: 创建成功返回 incident_id，失败返回空字符串
@@ -491,14 +502,8 @@ def create_phone_incident(data: dict, app_key: str, channel_id: str, maid: str =
         logger.error("FLASHCAT_CHANNEL_ID 不是有效数字: maid=%s channel_id=%s", maid, channel_id)
         return ""
 
-    schedule_id = schedule_id or Config.FLASHCAT_SCHEDULE_ID
-    try:
-        schedule_id = int(schedule_id)
-    except (TypeError, ValueError):
-        schedule_id = 0
-    oncall = get_oncall_person_ids(app_key, schedule_id, maid=maid) if schedule_id > 0 else []
-    person_ids = list(dict.fromkeys(person_id for person_id in oncall
-                                   if type(person_id) is int and person_id > 0))
+    person_ids = (phone_assignees(app_key, schedule_id, maid)
+                  if preflight_assignees is None else preflight_assignees)
     if not person_ids:
         logger.warning("Flashcat 无可用值班人，跳过创建故障: maid=%s channel_id=%s schedule_id=%s",
                        maid, channel_id_int, schedule_id)

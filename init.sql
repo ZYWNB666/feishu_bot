@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS alert_data (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录创建时间，用于按插入顺序排序'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警数据表';
 
--- 已校准的 TTFT 电话升级按规则、租户和 endpoint 持久化
+-- TTFT 电话升级按租户、模型和端点持久化，行内按电话路由去重
 CREATE TABLE IF NOT EXISTS alert_ttft_phone_episode (
     rule_uid VARCHAR(64) NOT NULL,
     tenant VARCHAR(128) NOT NULL,

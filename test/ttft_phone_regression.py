@@ -1,4 +1,4 @@
-"""Hy4 电话升级回归。用临时数据库跑完整状态转换，HTTP 全部模拟。"""
+"""TTFT 电话升级回归。用临时数据库跑完整状态转换，HTTP 全部模拟。"""
 import copy
 import json
 import os
@@ -14,6 +14,7 @@ os.environ.setdefault('APP_ID', 'test')
 os.environ.setdefault('APP_SECRET', 'test')
 os.environ.setdefault('MYSQL_PASSWORD', 'test')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from alerts_format import flashcat_utils as flashcat
 from feishu_utils import alert_handler, ttft_phone as phone
 
 
@@ -33,10 +34,11 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.db = sqlite3.connect(':memory:')
         self.stack.callback(self.db.close)
+        self.db.create_function('JSON_UNQUOTE', 1, lambda x: x)
         self.db.executescript("""
             CREATE TABLE alert_ttft_phone_episode (rule_uid, tenant, ep, episode, PRIMARY KEY(rule_uid,tenant,ep));
-            CREATE TABLE alert_config (id INTEGER PRIMARY KEY, group_id, flashcat_channel_id);
-            INSERT INTO alert_config VALUES (6, 'group', '42');
+            CREATE TABLE alert_config (id INTEGER PRIMARY KEY, group_id, flashcat_channel_id, flashcat_schedule_id);
+            INSERT INTO alert_config VALUES (6, 'group', '42', NULL);
             CREATE TABLE alert_data (id PRIMARY KEY, group_id, message_id, card_content, incident_id);
             INSERT INTO alert_data VALUES ('maid', 'group', 'mid', NULL, NULL);
         """)
@@ -53,43 +55,41 @@ class PhoneEpisodeTests(unittest.TestCase):
         def mock(owner, name, **kwargs):
             return self.stack.enter_context(patch.object(owner, name, **kwargs))
         mock(phone, 'db_cursor', new=db_cursor)
+        mock(phone.ttft_delivery, 'db_cursor', new=db_cursor)
+        mock(phone.ttft_rules, 'refresh_catalog')
+        mock(phone.ttft_rules, 'confirmed_normal', return_value=False)
         self.t0 = datetime(2026, 12, 4, 1, 20, 47, tzinfo=timezone.utc).timestamp()
         self.clock = mock(phone.time, 'time', return_value=self.t0)
-        mock(phone.Config, 'HY4_TTFT_PHONE_ENABLED', new=True)
+        mock(phone.Config, 'TTFT_PHONE_ENABLED', new=True)
+        mock(phone.Config, 'TTFT_PHONE_DRY_RUN', new=False)
         mock(phone.Config, 'FLASHCAT_APP_KEY', new='test')
-        self.route = {'id': 6, 'group_id': 'group', 'template_type': 'biz', 'rank': 'p0'}
+        self.route = {'id': 6, 'group_id': 'group', 'template_type': 'biz', 'rank': 'p0', 'flashcat_channel_id': '42'}
         self.data = {'status': 'firing', 'alerts': [{
             'status': 'firing', 'fingerprint': 'fp', 'startsAt': iso(self.t0 - 60),
-            'generatorURL': f'https://grafana.test/alerting/grafana/{phone.RULE_UID}/view',
-            'labels': {**phone.LABELS, 'alertname': 'Hy4 TTFT P99', 'severity': 'p0'},
+            'generatorURL': f'https://grafana.test/alerting/grafana/{phone._LEGACY[0]}/view',
+            'labels': {'tenant': phone._LEGACY[1], 'model': 'Hy4', 'ep': phone._LEGACY[2], 'alertname': 'Hy4 TTFT P99', 'severity': 'p0'},
         }]}
-        self.card = {'header': {'title': {'content': '🔔 Hy4  [P0]'}},
-                     'elements': [{'tag': 'action', 'actions': [{'url': 'https://grafana.test'}]}]}
         self.client = MagicMock()
-        self.client.get_message.side_effect = lambda _: {'body': {'content': json.dumps(self.card)}}
-        self.client.patch_message.side_effect = lambda _, text: self.card.update(json.loads(text))
-        self.counts = {}  # 数据时刻 -> (总请求，超过 100 秒的请求)
-        self.vm = mock(phone.trend_gate, '_vm_query', side_effect=self.histogram)
+        self.client.reply_message.return_value = {'code': 0, 'data': {'message_id': 'reply'}}
+        self.evaluate = mock(phone.ttft_rules, 'evaluate', side_effect=self.evaluate_stub)
         self.am = mock(phone.trend_gate, '_request_json', side_effect=lambda *a, **kw: [{
             **self.data['alerts'][0], 'status': {'state': 'active'}}])
-        mock(phone.flashcat, 'probe_flashcat_api', return_value=(True, ''))
-        self.integration = mock(phone.flashcat, 'get_channel_grafana_integration_key', return_value='dedicated')
-        self.send = mock(phone.flashcat, 'send_phone_alert', return_value=True)
-        self.incident = mock(phone.flashcat, 'create_phone_incident', return_value='incident')
+        mock(flashcat, 'probe_flashcat_api', return_value=(True, ''))
+        self.integration = mock(flashcat, 'get_channel_grafana_integration_key', return_value='dedicated')
+        self.send = mock(flashcat, 'send_phone_alert', return_value=True)
+        self.incident = mock(flashcat, 'create_phone_incident', return_value='incident')
         self.stack.enter_context(patch('requests.sessions.Session.request', side_effect=AssertionError('禁止外部 HTTP')))
         self.stack.enter_context(patch('db.pool._build_pool', side_effect=AssertionError('禁止外部数据库')))
 
-    def histogram(self, query, *, start, end, step):
-        self.assertEqual(start, end)
-        self.assertIn('magik_model_ttft_ms_bucket', query)
-        self.assertIn('[120s]', query)
-        total, slow = self.counts.get(start, (20_000, 140))
-        return [{'metric': {**phone.LABELS, 'le': bucket}, 'values': [[start, count]]}
-                for bucket, count in (('+Inf', total), ('100000.0', total - slow))]
+    def evaluate_stub(self, data, first, now, active):
+        return phone.ttft_rules.Decision(now >= max(first + 300, active + 60), 'test', 'evidence')
 
     def state(self):
         row = self.db.execute('SELECT episode FROM alert_ttft_phone_episode').fetchone()
         return json.loads(row[0]) if row else {}
+
+    def group(self):
+        return next(iter(self.state()['groups'].values()))
 
     def p0(self, seconds=0, message='mid', route=None):
         self.clock.return_value = self.t0 + seconds
@@ -107,40 +107,69 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.clock.return_value = self.t0 + seconds
         phone.run_due(self.client)
 
-    def test_five_minutes_from_first_card_and_one_call_across_routes_and_workers(self):
+    def test_independent_timers_one_call_per_destination_and_thread_replies(self):
         self.p0()
-        self.p0(245, route={'group_id': 'another-group', 'id': 9})
-        self.p0(285)
+        self.p0(90, 'second-group-card', route=dict(self.route, group_id='group2'))
+        self.p0(180)
+        original = copy.deepcopy(self.data)
+        self.data['alerts'][0].update(generatorURL='https://grafana.test/alerting/grafana/p50/view',
+                                      fingerprint='p50', startsAt=iso(self.t0 + 220))
+        self.p0(245, 'p50-card')
         self.tick(299)
-        self.vm.assert_not_called()
-        self.tick(300)
-        self.tick(300)
-        self.tick(360)
-        self.assertEqual(self.state()['first_p0'], self.t0)
-        self.integration.assert_called_once_with('test', '42', 'maid')
-        self.send.assert_called_once()
-        self.incident.assert_not_called()
-        self.assertEqual(self.state()['delivery'], 'sent')
-        self.assertTrue(self.card['header']['title']['content'].endswith('[Phone]'))
-        self.assertEqual(self.card['elements'][1]['tag'], 'action')
-        self.client.patch_message.assert_called_once()
-
-    def test_morning_replay_waits_for_two_severe_snapshots_after_grace(self):
-        # 09:25:17 / 09:25:47 和 09:33:47 / 09:34:17 的历史值；快照留有 30s 采集延迟。
-        self.p0()
-        self.counts.update({self.t0 + 270: (17371, 109), self.t0 + 300: (17539, 43),
-                            self.t0 + 780: (17455, 140), self.t0 + 810: (16780, 199)})
-        self.tick(330)
         self.send.assert_not_called()
-        self.tick(840)
+        self.assertEqual(sorted(m['first_p0'] for m in self.group()['members'].values()), [self.t0, self.t0 + 245])
+        self.data = original
+        self.tick(330)
+        self.tick(330)
+        self.tick(650)
         self.send.assert_called_once()
+        self.assertEqual(self.group()['delivery'], 'sent')
+        self.assertEqual({c.args[0] for c in self.client.reply_message.call_args_list},
+                         {'mid', 'p50-card', 'second-group-card'})
+        self.p0(660, 'worse')
+        self.tick(665)
+        self.assertEqual(self.client.reply_message.call_count, 4)
+        self.recover(680)
+        self.tick(850)
+        self.assertEqual(len(self.group()['members']), 1)
+        self.send.assert_called_once()
+
+    def test_unique_phone_routes_do_not_suppress_one_another(self):
+        self.db.execute("INSERT INTO alert_config VALUES (7, 'another', '77', NULL)")
+        self.p0()
+        self.p0(5, 'mid2', dict(id=7, group_id='another', flashcat_channel_id='77'))
+        self.tick(310)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(len(self.state()['groups']), 2)
+        self.recover(360)
+        self.assertTrue(all(not g['members'] for g in self.state()['groups'].values()))
+
+    def test_dry_run_has_no_external_notifications(self):
+        self.p0()
+        with patch.object(phone.Config, 'TTFT_PHONE_DRY_RUN', True):
+            self.tick(300)
+            self.tick(360)
+        self.integration.assert_not_called()
+        self.send.assert_not_called()
+        self.client.reply_message.assert_not_called()
+
+    def test_upgrade_does_not_redial_legacy_hy4(self):
+        prior = dict(first_p0=self.t0, active_since=self.t0, source_start=self.t0-60,
+                     group_id='group', config_id=6, maid='maid', message_id='mid', delivery='sent',
+                     next_check=None, data=self.data)
+        self.db.execute('INSERT INTO alert_ttft_phone_episode VALUES (?,?,?,?)',
+                        (*phone._LEGACY, json.dumps(prior)))
+        self.p0(400, 'worse')
+        self.tick(401)
+        self.send.assert_not_called()
+        self.assertEqual(self.group()['delivery'], 'sent')
 
     def test_relapse_preserves_first_p0_but_requires_two_new_samples(self):
         self.p0()
         resolved = self.recover(240)
         self.p0(250)  # 旧 firing 的延迟重投
         self.tick(299)
-        self.vm.assert_not_called()
+        self.send.assert_not_called()
         self.data['alerts'][0].update(startsAt=iso(self.t0 + 290), fingerprint='new-fp')
         self.p0(300, 'refired')
         phone.record_recovery(resolved)  # 上一轮延迟的 resolved
@@ -148,7 +177,7 @@ class PhoneEpisodeTests(unittest.TestCase):
             self.tick(second)
             self.send.assert_not_called()
         self.tick(360)
-        self.assertEqual(self.state()['first_p0'], self.t0)
+        self.assertEqual(next(iter(self.group()['members'].values()))['first_p0'], self.t0)
         self.send.assert_called_once()
         self.recover(400)
         self.data['alerts'][0]['startsAt'] = iso(self.t0 + 430)
@@ -166,7 +195,7 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.send.assert_called_once()
         self.tick(780)
         self.assertEqual(self.send.call_count, 2)
-        self.assertEqual(self.state()['first_p0'], self.t0 + 480)
+        self.assertEqual(next(iter(self.group()['members'].values()))['first_p0'], self.t0 + 480)
 
     def test_resolved_tombstone_prevents_reopening_from_a_stale_worker(self):
         self.recover(10)
@@ -177,7 +206,7 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.recover(80)
         self.tick(200)
         self.p0(201)
-        self.assertEqual(self.state()['last_end'], self.t0 + 80)
+        self.assertIn(self.t0 + 80, self.state()['ended'].values())
         self.assertIsNone(self.state()['next_check'])
         self.send.assert_not_called()
 
@@ -188,7 +217,7 @@ class PhoneEpisodeTests(unittest.TestCase):
         # 在恢复后的第 119 秒复发，但新的 P0 在第 220 秒才送达。
         self.data['alerts'][0]['startsAt'] = iso(self.t0 + 359)
         self.p0(460, 'late-card')
-        self.assertEqual(self.state()['first_p0'], self.t0)
+        self.assertEqual(next(iter(self.group()['members'].values()))['first_p0'], self.t0)
         self.tick(520)
         self.send.assert_called_once()
 
@@ -210,7 +239,7 @@ class PhoneEpisodeTests(unittest.TestCase):
             _, status = alert_handler.process_alert_request(resolved, self.client)
         self.assertEqual(status, 500)
         self.tick(301)
-        self.assertIn('recovering_at', self.state())
+        self.assertIn('ended_at', self.group())
         self.send.assert_not_called()
 
     def test_current_grafana_instance_must_be_active_and_unsilenced(self):
@@ -223,32 +252,28 @@ class PhoneEpisodeTests(unittest.TestCase):
             self.tick(300 + i * 30)
         self.send.assert_not_called()
 
-    def test_both_snapshots_need_all_three_thresholds_and_valid_exact_buckets(self):
-        for counts in ((299, 160), (500, 99), (20_000, 139)):
-            with self.subTest(counts=counts):
-                self.counts = {self.t0 - 60: counts}
-                self.assertIsNone(phone._impact(self.t0, self.t0 - 300))
-        self.vm.side_effect = lambda q, **kw: [
-            {'metric': {**phone.LABELS, 'le': '+Inf'}, 'values': [[kw['start'], 20_000]]}]
-        with self.assertRaisesRegex(ValueError, '100 秒桶'):
-            phone._impact(self.t0, self.t0 - 300)
-        self.vm.side_effect = None
-        self.vm.return_value = []
-        with self.assertRaises(ValueError):
-            phone._impact(self.t0, self.t0 - 300)
-
-    def test_ambiguous_receipt_and_card_patch_failure_never_redial(self):
+    def test_ambiguous_receipt_and_thread_reply_failure_never_redial(self):
         self.p0()
         self.send.side_effect = TimeoutError()
+        self.client.reply_message.side_effect = RuntimeError('Feishu unavailable')
         self.tick(300)
-        self.assertEqual(self.state()['delivery'], 'unconfirmed')
-        self.client.patch_message.side_effect = RuntimeError('Feishu unavailable')
-        self.tick(301)
-        self.client.patch_message.side_effect = None
+        self.assertEqual(self.group()['delivery'], 'unconfirmed')
+        self.client.reply_message.side_effect = None
         self.tick(331)
+        self.tick(362)
         self.send.assert_called_once()
-        self.assertEqual(self.client.patch_message.call_count, 2)
-        self.assertIn('结果待核对', self.client.patch_message.call_args.args[1])
+        self.assertEqual(self.client.reply_message.call_count, 2)
+        self.assertIn('未确认', self.client.reply_message.call_args.args[2])
+        self.assertEqual(len({c.kwargs['uuid'] for c in self.client.reply_message.call_args_list}), 1)
+
+    def test_rejection_is_final(self):
+        self.p0()
+        self.send.side_effect = flashcat.PhoneDeliveryRejected('HTTP 429')
+        self.tick(300)
+        self.tick(360)
+        self.send.assert_called_once()
+        self.assertEqual(self.group()['delivery'], 'rejected')
+        self.incident.assert_not_called()
 
     def test_restart_between_dispatch_and_receipt_does_not_resubmit(self):
         self.p0()
@@ -256,9 +281,9 @@ class PhoneEpisodeTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.tick(300)
         self.tick(361)
-        self.assertEqual(self.state()['delivery'], 'unconfirmed')
+        self.assertEqual(self.group()['delivery'], 'unconfirmed')
         self.send.assert_called_once()
-        self.assertIn('结果待核对', self.client.patch_message.call_args.args[1])
+        self.assertIn('未确认', self.client.reply_message.call_args.args[2])
 
     def test_upgrade_or_interrupted_registration_restores_only_a_delivered_p0(self):
         self.data['_route_maids'] = {'group': 'maid'}
@@ -272,7 +297,7 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.assertFalse(self.state())
         self.db.execute("UPDATE alert_data SET message_id='mid'")
         phone.restore_p0(self.data, self.route, state)
-        self.assertEqual(self.state()['first_p0'], self.t0)
+        self.assertEqual(next(iter(self.group()['members'].values()))['first_p0'], self.t0)
         self.tick(300)
         self.send.assert_called_once()
         self.recover(350)
@@ -283,37 +308,17 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.p0()
         self.integration.return_value = ''
         self.tick(300)
-        self.assertEqual(self.state()['delivery'], 'ready')
+        self.assertEqual(self.group()['delivery'], 'ready')
         self.incident.assert_not_called()
         self.send.assert_not_called()
         self.integration.return_value = 'dedicated'
         self.tick(330)
         self.send.assert_called_once()
 
-    def test_rejection_retries_with_fresh_impact_and_direct_channel_receipt(self):
-        self.db.execute('UPDATE alert_config SET flashcat_channel_id=NULL')
-        self.data['alerts'][0]['labels']['FLASHCAT_CHANNEL_ID'] = '17'
-        self.incident.side_effect = [phone.flashcat.PhoneDeliveryRejected('HTTP 429'), 'incident']
-        self.p0()
-        self.tick(300)
-        self.assertEqual(self.state()['delivery'], 'ready')
-        self.counts[self.t0 + 300] = (20000, 10)
-        self.tick(330)
-        self.incident.assert_called_once()
-        self.tick(390)
-        self.assertEqual(self.incident.call_args.args[2], '17')
-        self.assertEqual(self.state()['delivery'], 'sent')
-        self.assertEqual(self.db.execute('SELECT incident_id FROM alert_data').fetchone()[0], 'incident')
-        self.send.assert_not_called()
-
-    def test_only_successful_scoped_p0_arms_through_delivery_path(self):
+    def test_only_delivered_p0_enters_queue(self):
         self.assertTrue(phone.matches(self.data))
-        for key in phone.LABELS:
-            other = copy.deepcopy(self.data)
-            other['alerts'][0]['labels'][key] = 'other'
-            self.assertFalse(phone.matches(other))
         other = copy.deepcopy(self.data)
-        other['alerts'][0]['generatorURL'] = 'https://grafana.test/alerting/grafana/other/view'
+        other['alerts'][0]['labels']['severity'] = 'phone'
         self.assertFalse(phone.matches(other))
         with ExitStack() as stack:
             formatted = stack.enter_context(patch.object(alert_handler, 'alert_data_api'))
@@ -330,17 +335,17 @@ class PhoneEpisodeTests(unittest.TestCase):
 class FlashcatReceiptTests(unittest.TestCase):
     def test_known_rejection_and_unknown_delivery_are_distinct_for_both_transports(self):
         data = {'alerts': [{'labels': {'alertname': 'TTFT'}}]}
-        for call in (lambda: phone.flashcat.create_phone_incident(data, 'app', '42', schedule_id='73',
+        for call in (lambda: flashcat.create_phone_incident(data, 'app', '42', schedule_id='73',
                                                                   report_rejection=True),
-                     lambda: phone.flashcat.send_phone_alert(data, 'integration', report_rejection=True)):
+                     lambda: flashcat.send_phone_alert(data, 'integration', report_rejection=True)):
             response = MagicMock(status_code=429)
-            with patch.object(phone.flashcat, 'get_oncall_person_ids', return_value=[91]), \
-                 patch.object(phone.flashcat.requests, 'post', return_value=response):
-                with self.assertRaises(phone.flashcat.PhoneDeliveryRejected):
+            with patch.object(flashcat, 'get_oncall_person_ids', return_value=[91]), \
+                 patch.object(flashcat.requests, 'post', return_value=response):
+                with self.assertRaises(flashcat.PhoneDeliveryRejected):
                     call()
                 response.status_code = 200
                 response.json.return_value = {'error': {'code': 'Denied'}}
-                with self.assertRaises(phone.flashcat.PhoneDeliveryRejected):
+                with self.assertRaises(flashcat.PhoneDeliveryRejected):
                     call()
                 response.json.side_effect = ValueError('partial receipt')
                 self.assertFalse(call())

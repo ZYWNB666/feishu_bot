@@ -117,6 +117,9 @@ def _make_label_dedup_key(data: dict, group_id: str) -> str:
         if alerts:
             alertname = alerts[0].get('labels', {}).get('alertname', '')
     identity = {'alertname': alertname, 'group_id': group_id}
+    if ttft_phone.matches(data):
+        labels = data['alerts'][0]['labels']
+        identity['ttft_scope'] = [labels.get(k) for k in ('tenant', 'model', 'ep')]
     phone_key = _phone_integration_key_override(data)
     if phone_key:
         identity['phone_integration_key'] = phone_key
@@ -383,7 +386,7 @@ def process_alert_request(data, feishu_client):
                     # 预先关联日志失败不终止整批；子请求按原有路径报告路由错误。
                     normal_subs.append(sub)
                     continue
-                (trend_subs if trend_gate.is_enabled_for(sub) else normal_subs).append(sub)
+                (trend_subs if trend_gate.is_enabled_for(sub) or ttft_phone.matches(sub) else normal_subs).append(sub)
             sub_payloads = trend_subs + _group_and_aggregate_by_alertname(normal_subs)
             all_responses = []
             all_failed = 0
@@ -422,7 +425,7 @@ def process_alert_request(data, feishu_client):
             }, 500 if all_routes_failed else 200
 
         # 恢复一到即暂停电话，包括重复 webhook 和原 P0 卡更新失败的情况。
-        if _is_all_resolved(data) and ttft_phone.matches(data):
+        if ttft_phone.matches(data) and data['alerts'][0].get('status') == 'resolved':
             ttft_phone.record_recovery(data)
 
         # 先确定目标群和 MAID，使筛选、去重和查询日志也能按 MAID 检索。

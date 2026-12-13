@@ -70,4 +70,5 @@ Desktop.ini
 test_*.py
 !test/test_feishu_user_sync.py
 !test/test_alert_trace.py
+!test/test_ttft_*.py
 example_send_local.py

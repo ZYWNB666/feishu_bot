@@ -20,6 +20,13 @@ NOW = 1000
 SNAPSHOT_TIME = NOW - impact.SNAPSHOT_LAG_SECONDS
 LABELS = {'tenant': 't', 'model': 'm'}
 EXPR = 'histogram_quantile(0.99, sum by(model, le, tenant)(rate(magik_model_ttft_ms_bucket{tenant="t",model="m"}[10m]))) / 1000'
+KIMI = '''histogram_quantile(0.50, sum by (model, le, tenant, ep)(
+  rate(magik_model_ttft_ms_bucket{tenant="t",model="m",ep="e"}[5m]))) /1000 >= 0
+  and on (tenant, model, ep) (
+      sum by (tenant, model, ep) (
+        increase(magik_model_ttft_ms_count{tenant="t", model="m", ep="e"}[5m])
+      ) >= 100
+  )'''
 
 
 def window(slow, total=1000, severe=0):
@@ -58,6 +65,51 @@ def tearDownModule():
 class ImpactAlgorithmTests(unittest.TestCase):
     def setUp(self):
         self.spec = impact.parse_histogram(EXPR, LABELS)
+
+    def test_guarded_kimi_impact_preserves_complete_main_query_and_legacy_recovery(self):
+        labels = dict(LABELS, ep='e')
+        data = {'alerts': [{'generatorURL': 'https://g/alerting/grafana/r/view', 'labels': labels}]}
+        for percentile, threshold, recovery in (('0.50', 4, 3.5), ('0.95', 45, 40)):
+            expression = KIMI.replace('0.50', percentile)
+            results = [{'metric': labels, 'values': [[t, str(threshold * 3)] for t in range(820, 1001, 15)]}]
+            windows = {sec: impact.HistogramWindow({1000: 0, 150000: 0, math.inf: total})
+                       for sec, total in ((90, 1000), (300, 3000))}
+            with self.subTest(percentile=percentile), \
+                 patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
+                 patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
+                 patch.object(gate, '_load_rule', return_value=(expression, threshold, recovery, 'higher_worse')), \
+                 patch.object(gate, '_vm_query', return_value=results) as query, \
+                 patch.object(impact, 'read_windows', return_value=windows) as read, \
+                 patch.object(gate, '_request_count', return_value=1000), \
+                 patch.object(gate.time, 'time', return_value=NOW):
+                decision = gate.decide(data, 820, gate.TrendPolicy(request_metric='auto'))
+                self.assertEqual(decision.notification_severity, 'p0')
+                self.assertEqual(query.call_args.args[0], expression)
+                spec = read.call_args.args[0]
+                self.assertEqual((spec.quantile, spec.divisor), (float(percentile), 1000))
+                self.assertEqual(spec.source, 'magik_model_ttft_ms_bucket{tenant="t",model="m",ep="e"}')
+                query.return_value = [{'metric': dict(labels, le=le), 'values': [[NOW, '200']]}
+                                      for le in ('1000', '+Inf')]
+                self.assertTrue(gate._short_window_recovered(expression, labels, recovery, gate.TrendPolicy(), NOW))
+
+    def test_warning_upper_bound_requires_identical_histogram_and_grouping(self):
+        left = f'( {EXPR} >= 0 )'
+        warning = f'{left} and on (tenant, model) ( {left} <= 120 )'
+        self.assertEqual(impact.parse_histogram(warning, LABELS), self.spec)
+        for changed in (left.replace('0.99', '0.95'), left.replace('1000', '1'), left + ' * 2'):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                impact.parse_histogram(f'{left} and on (tenant,model) ({changed} <= 120)', LABELS)
+
+    def test_arbitrary_guard_and_transforms_are_unsupported(self):
+        for expression in (KIMI.replace('>= 100', '>= bool 100'), KIMI.replace('and on', 'or on'),
+                           KIMI.replace('and on (tenant, model, ep)', 'and on (model)'),
+                           KIMI.replace('sum by (tenant, model, ep)', 'sum by (tenant, model)'),
+                           KIMI.replace('ttft_ms_count', 'tpot_ms_count'),
+                           KIMI.replace('ep="e"', 'ep="other"', 1),
+                           KIMI.replace('[5m]', '[1m]', 1),
+                           KIMI + ' * 2', KIMI.split('and on')[0] + ' * (up > bool 5)'):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                impact.parse_histogram(expression, dict(LABELS, ep='e'))
 
     def test_realtime_single_point_query_overrides_vm_latency_offset(self):
         with patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query_range'), \
