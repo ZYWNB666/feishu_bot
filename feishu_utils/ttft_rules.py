@@ -112,6 +112,11 @@ def refresh_catalog():
         logger.warning('event=ttft_phone.catalog_failed error=%s', type(exc).__name__)
 
 
+def catalog_rule(uid):
+    """仅读当前缓存供调试展示，不额外请求 Grafana。"""
+    return _catalog.get(uid) if time.monotonic() < _catalog_until else None
+
+
 def matches(data):
     uid = trend_gate.rule_uid(data)
     if not uid:

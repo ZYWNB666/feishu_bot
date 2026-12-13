@@ -76,7 +76,7 @@ class FeishuApiClient:
         """
         self.send("open_id", open_id, "text", content)
 
-    def send(self, receive_id_type, receive_id, msg_type, content):
+    def send(self, receive_id_type, receive_id, msg_type, content, *, uuid=None):
         """
         发送消息
 
@@ -104,6 +104,8 @@ class FeishuApiClient:
             "content": content,
             "msg_type": msg_type,
         }
+        if uuid:
+            req_body["uuid"] = uuid
 
         # 发送请求
         logger.info("发送消息: %s=%s, msg_type=%s", receive_id_type, receive_id, msg_type)

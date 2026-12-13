@@ -11,7 +11,7 @@ from config.constants import (
     TREND_LOG_RETENTION_DAYS, TREND_LOG_CLEANUP_SECONDS,
 )
 from db.pool import db_cursor
-from feishu_utils import trend_gate, trend_digest, ttft_phone
+from feishu_utils import trend_gate, trend_digest, ttft_phone, ttft_debug
 from utils.alert_trace import route_context, set_maid
 
 logger = logging.getLogger(__name__)
@@ -212,6 +212,7 @@ def _process_pending_state(key, feishu_client, current, data):
 
 
 def start_trend_worker(feishu_client):
+    ttft_debug.start(feishu_client)
     # 避免批量趋势查询拖延电话确认，跨线程/进程互斥由电话事件的数据库行锁负责。
     def phones():
         while True:

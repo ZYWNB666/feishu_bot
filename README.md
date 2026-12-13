@@ -712,6 +712,26 @@ feishu_bot/
   `thread_reply`、`recovery`，按 `episode` 关联同轮各卡片。
   回退旧版前通过环境设置 `HY4_TTFT_PHONE_ENABLED=false`，旧版无法识别 v2 去重状态，避免在途事件重复拨号。
 
+### TTFT 调试群
+
+通过机器人环境变量控制。修改后重启进程或滚动发布，使用飞书群的 chat_id。
+
+```dotenv
+TTFT_DEBUG_ENABLED=false
+TTFT_DEBUG_CHAT_ID=
+```
+
+设为 `true` 并填入单个合法 `oc_` 群 ID 后生效，机器人需在群内且可发消息。未配置或格式无效时不发调试消息。
+调试线程启动时扫描当前等待记录，随后由状态变化唤醒，每 15 秒兜底复查一次。
+
+- `observation` 表示尚未发到业务群，处于趋势观察或 P1 静默观察。排除恢复确认、发送失败重试及已发送实例。
+- `phone` 表示已送达 P0，电话事件仍处于 ready。已尝试或结束的事件不再通知。调试卡片不 @ 人、不带操作按钮。
+
+调试器只读 MySQL。按目标群、阶段和原 MAID 复用飞书 UUID，当前进程最多缓存最近 10000 个成功标识。
+发送失败时，仍处于该阶段的消息 60 秒后重试。重启后去重依赖飞书 UUID 的有效期。关闭调试不会关闭正式告警或电话。
+查询 `event=ttft_debug.sent`、`event=ttft_debug.retry` 和日志字段 `maid` 查看结果。运行日志中的请求处理状态见
+`event=alert.request.complete`，同一批次可能关联多个 MAID。启动、目录刷新和框架访问日志不对应单条告警。
+
 ### 数据库分离
 
 如果告警数据量大，可以将告警数据库和配置数据库分离：

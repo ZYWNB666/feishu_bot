@@ -1,6 +1,7 @@
 """TTFT 电话升级回归。用临时数据库跑完整状态转换，HTTP 全部模拟。"""
 import copy
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -16,6 +17,7 @@ os.environ.setdefault('MYSQL_PASSWORD', 'test')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from alerts_format import flashcat_utils as flashcat
 from feishu_utils import alert_handler, ttft_phone as phone
+from utils import alert_trace
 
 
 def iso(timestamp):
@@ -106,6 +108,60 @@ class PhoneEpisodeTests(unittest.TestCase):
     def tick(self, seconds):
         self.clock.return_value = self.t0 + seconds
         phone.run_due(self.client)
+
+    def test_persisted_members_restore_log_context_for_dispatch_replies_and_recovery(self):
+        self.addCleanup(logging.setLogRecordFactory, logging.getLogRecordFactory())
+        alert_trace.install_log_context()
+        logger = logging.getLogger('ttft-test')
+
+        def probe(*args):
+            logger.info('preflight')
+            return 'dedicated'
+
+        def post(*args, **kwargs):
+            logger.info('post')
+            return True
+
+        def thread(mid, *args, **kwargs):
+            logger.info('thread %s', mid)
+            return {'code': 0, 'data': {'message_id': 'reply'}}
+
+        self.integration.side_effect = probe
+        self.send.side_effect = post
+        self.client.reply_message.side_effect = thread
+        with self.assertLogs(level='INFO') as logs:
+            self.p0()
+            phone.record_p0(self.data, dict(self.route, group_id='group2'), 'other', 'mid2', self.t0)
+            self.tick(300)
+            self.recover(350)
+        self.assertTrue(all(r.maid in ('maid', 'other') for r in logs.records))
+        self.assertTrue(all(r.fingerprint == 'fp' for r in logs.records))
+        self.assertTrue(all(r.group_id == ('group' if r.maid == 'maid' else 'group2') for r in logs.records))
+        for event, expected in [('preflight', 'maid'), ('post', 'maid'), ('thread mid', 'maid'),
+                                ('thread mid2', 'other')]:
+            self.assertEqual([r.maid for r in logs.records if r.getMessage() == event], [expected])
+        for event in ('dispatch', 'delivery'):
+            record, = (r for r in logs.records if f'event=ttft_phone.{event} ' in r.getMessage())
+            self.assertIn('related_maids=maid,other', record.getMessage())
+        for event in ('thread_reply', 'recovery'):
+            self.assertEqual({r.maid for r in logs.records if f'event=ttft_phone.{event} ' in r.getMessage()},
+                             {'maid', 'other'})
+        self.assertIsNone(alert_trace.current_maid())
+
+    def test_failed_recheck_and_thread_retry_keep_card_maid(self):
+        self.addCleanup(logging.setLogRecordFactory, logging.getLogRecordFactory())
+        alert_trace.install_log_context()
+        self.p0()
+        self.evaluate.side_effect = TimeoutError()
+        with self.assertLogs(level='ERROR') as logs:
+            self.tick(300)
+        self.assertEqual([r.maid for r in logs.records], ['maid'])
+        self.evaluate.side_effect = self.evaluate_stub
+        self.client.reply_message.side_effect = TimeoutError()
+        with self.assertLogs(level='ERROR') as logs:
+            self.tick(331)
+        self.assertEqual([r.maid for r in logs.records], ['maid'])
+        self.assertIsNone(alert_trace.current_maid())
 
     def test_independent_timers_one_call_per_destination_and_thread_replies(self):
         self.p0()

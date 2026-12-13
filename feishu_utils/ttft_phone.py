@@ -13,6 +13,7 @@ from alerts_format.flashcat_utils import PhoneDeliveryRejected
 from config.config import Config
 from db.pool import db_cursor
 from feishu_utils import trend_gate, ttft_delivery, ttft_rules
+from utils.alert_trace import log_context
 
 logger = logging.getLogger(__name__)
 RECOVERY_SECONDS = 120
@@ -60,6 +61,17 @@ def _member(data, route, maid, message_id, sent_at):
 
 def _new_group():
     return dict(id=uuid.uuid4().hex, delivery='ready', members={})
+
+
+def _member_context(member):
+    """持久化的电话成员已去除 _route_maids，直接恢复原卡片的日志身份。"""
+    return log_context(maid=member['maid'], group_id=member['group_id'],
+                       fingerprint=member['data']['alerts'][0]['fingerprint'])
+
+
+def _maids(group):
+    return ','.join(sorted({card['maid'] for member in group['members'].values()
+                            for card in member['cards'].values()}))
 
 
 def _upgrade(old, cursor):
@@ -111,6 +123,7 @@ def _queue(state, group, member, when):
     # 话题回执独立于电话状态，即使恢复、下轮开始也可以重试旧消息。
     mid = member['message_id']
     state['replies'][mid] = dict(message_id=mid, maid=member['maid'], episode=group['id'],
+                                 group_id=member['group_id'], fingerprint=member['data']['alerts'][0]['fingerprint'],
                                  delivery=group['delivery'], evidence=group['evidence'],
                                  merged=mid != group.get('trigger'), due=when,
                                  data={'alerts': [{'labels': {'alertname': member['data']['alerts'][0]['labels'].get('alertname')}}]})
@@ -125,7 +138,7 @@ def record_p0(data, route, maid, message_id, sent_at, *, restoring=False):
         return
     member = _member(data, route, maid, message_id, sent_at)
     rid, source = member['route_id'], member['source']
-    with _edit(_scope(data)) as (state, _):
+    with _member_context(member), _edit(_scope(data)) as (state, _):
         if started <= state['ended'].get(source, state.get('legacy_end', 0)):
             return
         group = state['groups'].get(rid)
@@ -151,6 +164,8 @@ def record_p0(data, route, maid, message_id, sent_at, *, restoring=False):
                     prior['first_p0'] = member['first_p0']
                     if group['delivery'] not in ('ready', 'simulated'):
                         _queue(state, group, member, max(time.time(), group.get('reply_after', 0)))
+                    logger.info('event=ttft_phone.merge maid=%s episode=%s rule_uid=%s first_p0=%s',
+                                maid, group['id'], trend_gate.rule_uid(data), prior['first_p0'])
                     return
         elif group.get('first'):
             # 复发时 Grafana 指纹可能改变。只沿用同一规则在防抖期内的首次发送时间。
@@ -217,8 +232,10 @@ def record_recovery(data, ended_at=None):
             group['last_end'] = max(ended, group.get('last_end', 0))
             if not group['members']:
                 group['ended_at'] = group['last_end']
-            logger.info('event=ttft_phone.recovery maid=%s episode=%s remaining=%d',
-                        member['maid'], group['id'], len(group['members']))
+            for group_id, card in member['cards'].items():
+                with log_context(maid=card['maid'], group_id=group_id, fingerprint=alert['fingerprint']):
+                    logger.info('event=ttft_phone.recovery maid=%s episode=%s remaining=%d',
+                                card['maid'], group['id'], len(group['members']))
         if not state['replies'] and not any(g['members'] for g in state['groups'].values()):
             state['next_check'] = None
 
@@ -256,17 +273,21 @@ def _dispatch(key, group, member, decision, now):
         current = state['groups'].get(rid)
         if (not current or current['id'] != group['id'] or current['delivery'] != 'ready'
                 or current['members'].get(member['source']) != member or time.time() - now >= CHECK_SECONDS):
+            logger.info('event=ttft_phone.skip maid=%s episode=%s reason=stale_candidate', maid, group['id'])
             return False
+        maids = _maids(current)
         if dry:
             current['delivery'] = 'simulated'
-            logger.info('event=ttft_phone.dry_run maid=%s episode=%s reason=%s', maid, group['id'], decision.reason)
+            logger.info('event=ttft_phone.dry_run maid=%s episode=%s reason=%s related_maids=%s',
+                        maid, group['id'], decision.reason, maids)
             return True
         # 单次调用：占位提交后绝不回到 ready。即使进程在 POST 前后退出，也只补发未确认的话题。
         current.update(delivery='unconfirmed', trigger=mid, evidence=decision.evidence, reply_after=time.time() + 60)
         for other in current['members'].values():
-            for card in other['cards'].values():
-                _queue(state, current, {**other, **card}, current['reply_after'])
-    logger.info('event=ttft_phone.dispatch maid=%s episode=%s reason=%s', maid, group['id'], decision.reason)
+            for group_id, card in other['cards'].items():
+                _queue(state, current, {**other, **card, 'group_id': group_id}, current['reply_after'])
+    logger.info('event=ttft_phone.dispatch maid=%s episode=%s reason=%s related_maids=%s',
+                maid, group['id'], decision.reason, maids)
     receipt = None
     try:
         receipt = send()
@@ -287,8 +308,8 @@ def _dispatch(key, group, member, decision, now):
             cursor.execute('UPDATE alert_data SET incident_id=%s WHERE id=%s', (receipt, maid))
         _schedule(state, time.time())
     logger.log(logging.INFO if outcome == 'sent' else logging.ERROR,
-               'event=ttft_phone.delivery maid=%s episode=%s result=%s evidence=%s',
-               maid, group['id'], outcome, decision.evidence)
+               'event=ttft_phone.delivery maid=%s episode=%s result=%s related_maids=%s evidence=%s',
+               maid, group['id'], outcome, maids, decision.evidence)
     return True
 
 
@@ -301,14 +322,17 @@ def _replies(key, client):
         for item in state['replies'].values():
             _schedule(state, item['due'])
     for item in pending:
-        try:
-            reply = ttft_delivery.reply(client, item, merged=item['merged'])
-            with _edit(key) as (state, _):
-                state['replies'].pop(item['message_id'], None)
-            logger.info('event=ttft_phone.thread_reply maid=%s episode=%s reply=%s',
-                        item['maid'], item['episode'], reply)
-        except Exception:
-            logger.exception('event=ttft_phone.thread_retry maid=%s episode=%s', item['maid'], item['episode'])
+        # 兼容上线前已经在等待话题回执、只有 MAID 的记录。
+        with log_context(maid=item['maid'], group_id=item.get('group_id', '-'),
+                         fingerprint=item.get('fingerprint', '-')):
+            try:
+                reply = ttft_delivery.reply(client, item, merged=item['merged'])
+                with _edit(key) as (state, _):
+                    state['replies'].pop(item['message_id'], None)
+                logger.info('event=ttft_phone.thread_reply maid=%s episode=%s reply=%s',
+                            item['maid'], item['episode'], reply)
+            except Exception:
+                logger.exception('event=ttft_phone.thread_retry maid=%s episode=%s', item['maid'], item['episode'])
 
 
 def _process(key, client):
@@ -329,23 +353,24 @@ def _process(key, client):
             _schedule(state, now + 60)
     for group in groups.values():
         for member in sorted(group['members'].values(), key=lambda m: m['first_p0']):
-            try:
-                data = member['data']
-                now = time.time()
-                if group['delivery'] != 'ready':
-                    if ttft_rules.confirmed_normal(data):
+            with _member_context(member):
+                try:
+                    data = member['data']
+                    now = time.time()
+                    if group['delivery'] != 'ready':
+                        if ttft_rules.confirmed_normal(data):
+                            record_recovery(data, ended_at=now)
+                        continue
+                    decision = ttft_rules.evaluate(data, member['first_p0'], now, member['active_since'])
+                    logger.info('event=ttft_phone.evaluate maid=%s episode=%s rule_uid=%s elapsed=%d reason=%s',
+                                member['maid'], group['id'], trend_gate.rule_uid(data),
+                                now - member['first_p0'], decision.reason)
+                    if decision.recovered:
                         record_recovery(data, ended_at=now)
-                    continue
-                decision = ttft_rules.evaluate(data, member['first_p0'], now, member['active_since'])
-                logger.info('event=ttft_phone.evaluate maid=%s episode=%s rule_uid=%s elapsed=%d reason=%s',
-                            member['maid'], group['id'], trend_gate.rule_uid(data),
-                            now - member['first_p0'], decision.reason)
-                if decision.recovered:
-                    record_recovery(data, ended_at=now)
-                elif decision.eligible and _dispatch(key, group, member, decision, now):
-                    break
-            except Exception:
-                logger.exception('event=ttft_phone.recheck_failed maid=%s episode=%s', member['maid'], group['id'])
+                    elif decision.eligible and _dispatch(key, group, member, decision, now):
+                        break
+                except Exception:
+                    logger.exception('event=ttft_phone.recheck_failed maid=%s episode=%s', member['maid'], group['id'])
     _replies(key, client)
 
 

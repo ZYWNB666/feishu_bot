@@ -24,7 +24,7 @@ from config.constants import (
     RESOLVED_DEDUP_TTL,
 )
 from utils.bounded_cache import BoundedTTLCache
-from feishu_utils import ttft_phone
+from feishu_utils import ttft_phone, ttft_debug
 from utils.alert_trace import traced_request, traced_route, route_maid, set_maid, contextual_target, diagnostic_json, route_context
 
 # ── 告警去重缓存（基于 fingerprint+status 哈希）──
@@ -353,6 +353,13 @@ def _group_and_aggregate_by_alertname(sub_payloads: list) -> list:
 
 @traced_request
 def process_alert_request(data, feishu_client):
+    """在退出请求上下文前记录最终状态，方便用 MAID 查到 HTTP 处理结果。"""
+    result, status = _process_alert_request(data, feishu_client)
+    logger.info('event=alert.request.complete http_status=%s', status)
+    return result, status
+
+
+def _process_alert_request(data, feishu_client):
     """
     处理告警请求
     
@@ -392,7 +399,7 @@ def process_alert_request(data, feishu_client):
             all_failed = 0
             all_total = 0
             for sub in sub_payloads:
-                resp, child_status = process_alert_request(sub, feishu_client)
+                resp, child_status = _process_alert_request(sub, feishu_client)
                 summary = resp.get('summary', {})
                 child_total = summary.get('total') or len(resp.get('data', [])) or 1
                 if 'failed' in summary:
@@ -753,6 +760,7 @@ def _process_trend_config(data, config_row, alertname, feishu_client, key, polic
         try:
             reason = trend_gate.observe_without_notification(
                 key, config_row['id'], data, first_seen, decision, state)
+            ttft_debug.wake()
             return {'group_id': key[1], 'success': True, 'skipped': True, 'reason': reason}
         except Exception:
             logger.exception('P1观察状态保存失败，等待重试: %s', key)
@@ -787,6 +795,7 @@ def _process_trend_config(data, config_row, alertname, feishu_client, key, polic
         return _process_normal_trend_route(data, config_row, alertname, feishu_client)
 
     if decision.action == 'observe':
+        ttft_debug.wake()
         return {'group_id': key[1], 'success': True, 'skipped': True,
                 'reason': decision.reason}
 
@@ -1068,6 +1077,7 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
         if alert_severity == 'p0' and not is_phone_alert and ttft_phone.matches(data):
             try:
                 ttft_phone.record_p0(data, config_row, maid, message_id, sent_at)
+                ttft_debug.wake()
             except Exception:
                 # 飞书已确认送达，不能因为登记电话观察失败而重发 P0 卡片。
                 logger.exception('event=ttft_phone.arm_failed maid=%s message_id=%s', maid, message_id)

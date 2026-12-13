@@ -200,6 +200,7 @@ class TraceTests(unittest.TestCase):
             response, status = alert_handler.process_alert_request(data, object())
         self.assertEqual(status, 200)
         self.assertEqual(response['summary']['success'], 1)
+        self.assertIn('event=alert.request.complete http_status=200', logs.records[-1].getMessage())
         self.assertTrue(all(expected in r.maid for r in logs.records))
 
     def test_unmatched_route_logs_payload_details_and_redacts_credentials(self):
@@ -214,6 +215,7 @@ class TraceTests(unittest.TestCase):
              self.assertLogs(level='DEBUG') as logs:
             _, status = alert_handler.process_alert_request(data, object())
         self.assertEqual(status, 404)
+        self.assertIn('event=alert.request.complete http_status=404', logs.records[-1].getMessage())
         text = '\n'.join(r.getMessage() for r in logs.records)
         for value in ('event=alert.detail', 'event=alert.payload', 'tenant-test', 'fp-test',
                       '当前值 31，阈值 30', '"A": 31', 'event=route.lookup', 'event=route.unmatched'):

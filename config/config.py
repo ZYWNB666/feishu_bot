@@ -51,6 +51,8 @@ class Config:
     TREND_IMPACT_ENABLED = os.getenv("TREND_IMPACT_ENABLED", "false").lower() == "true"
     TTFT_PHONE_ENABLED = os.getenv("TTFT_PHONE_ENABLED", os.getenv("HY4_TTFT_PHONE_ENABLED", "true")).lower() == "true"
     TTFT_PHONE_DRY_RUN = os.getenv("TTFT_PHONE_DRY_RUN", "false").lower() == "true"
+    TTFT_DEBUG_ENABLED = os.getenv("TTFT_DEBUG_ENABLED", "false").strip().lower() == "true"
+    TTFT_DEBUG_CHAT_ID = os.getenv("TTFT_DEBUG_CHAT_ID", "").strip()
     TTFT_VM_DATASOURCE_UID = os.getenv("TTFT_VM_DATASOURCE_UID", "ffw4ck8mtd88we")
     TREND_RULE_UID = os.getenv("TREND_RULE_UID", "tfk3tpot5p0e3f")
     TREND_GATE_MODE = TREND_GATE_MODE
