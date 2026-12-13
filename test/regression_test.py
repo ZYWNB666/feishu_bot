@@ -418,7 +418,7 @@ class SilenceExtensionTests(unittest.TestCase):
                 return "message-ops-custom"
 
         client = FakeFeishuClient()
-        with patch("alerts_format.savedb.save_card_content"):
+        with patch("alerts_format.savedb.update_message_id") as save:
             alert_to_feishu(
                 client,
                 "test alert",
@@ -427,6 +427,7 @@ class SilenceExtensionTests(unittest.TestCase):
                 maid="maid-ops-custom",
                 incident_id="incident-ops-custom",
             )
+        save.assert_called_once_with("maid-ops-custom", "message-ops-custom", client.content)
 
         card = json.loads(client.content)
         action_rows = [item for item in card["elements"] if item.get("tag") == "action"]

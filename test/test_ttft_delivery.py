@@ -130,11 +130,14 @@ class DeliveryTests(unittest.TestCase):
             self.assertIn('已接收', first['json']['content'])
             self.assertIn(self.state['evidence'], first['json']['content'])
             state = dict(self.state, message_id='another', delivery='unconfirmed')
-            delivery.reply(client, state, merged=True)
+            delivery.reply(client, state)
             body = self.post.call_args.kwargs['json']
             self.assertNotEqual(first['json']['uuid'], body['uuid'])
             self.assertIn('未确认', body['content'])
-            self.assertIn('合并', body['content'])
+            self.assertNotIn('合并', body['content'])
+            with self.assertRaisesRegex(ValueError, '合并'):
+                delivery.reply(client, dict(state, merged=True))
+            self.assertEqual(self.post.call_count, 3)
             delivery.reply(client, dict(self.state, delivery='rejected'))
             self.assertIn('拒绝', self.post.call_args.kwargs['json']['content'])
         self.probe.assert_not_called()

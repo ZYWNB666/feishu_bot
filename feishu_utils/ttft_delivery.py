@@ -1,4 +1,4 @@
-"""TTFT 电话投递和原卡片话题回执。电话调用名额由外层 MySQL 事务管理。"""
+"""TTFT 电话投递、触发卡话题回执和合并卡原地更新。"""
 
 import hashlib
 import json
@@ -10,6 +10,7 @@ from functools import partial
 from alerts_format import flashcat_utils as flashcat
 from config.config import Config
 from db.pool import db_cursor
+from feishu_utils.resolved_card import card_update_lock, mention_names, plain_mentions
 
 logger = logging.getLogger(__name__)
 
@@ -100,22 +101,79 @@ _RESULTS = {
 }
 
 
-def reply(feishu_client, state, *, merged=False):
+_MERGE_TEXT = {
+    'sent': '📞 已合并至同一故障。Flashcat 已接收电话告警，本轮不重复拨号。',
+    'rejected': '⚠️ 已合并至同一故障。Flashcat 已拒绝电话请求，请人工核对。',
+    'unconfirmed': '⚠️ 已合并至同一故障。电话升级未确认，请核对 Flashcat 投递结果。',
+}
+
+
+def patch_merged_card(feishu_client, state):
+    """只标注该次发送的原卡。同一 MAID 恶化换卡后，旧任务不能读写新卡。"""
+    maid, mid = state['maid'], state['message_id']
+    with card_update_lock(maid):
+        with db_cursor() as (_, cursor):
+            cursor.execute('SELECT card_content FROM alert_data WHERE id=%s AND message_id=%s', (maid, mid))
+            row = cursor.fetchone()
+        if not row:
+            return 'superseded'
+        original = row[0]
+        if not original:
+            message = feishu_client.get_message(mid)
+            original = ((message or {}).get('body') or {}).get('content')
+        card = json.loads(original) if isinstance(original, str) else original
+        if not isinstance(card, dict) or not isinstance(card.get('elements'), list) or not card.get('header'):
+            raise ValueError('无法读取合并告警原卡片')
+        if card['header']['title']['content'].startswith('✅ 已恢复｜'):
+            return 'resolved'
+        elements = card['elements']
+        text = _MERGE_TEXT[state['delivery']]
+        # 仅替换机器人自身的状态行，避免重试时重复追加或误改告警正文。
+        for element in elements:
+            label = element.get('text') or {}
+            if label.get('tag') == 'plain_text' and label.get('content') in _MERGE_TEXT.values():
+                if label['content'] == text:
+                    return 'unchanged'
+                label['content'] = text
+                break
+        else:
+            index = next((i for i, e in enumerate(elements) if e.get('tag') in ('action', 'note')), len(elements))
+            if index and elements[index - 1].get('tag') == 'hr':
+                index -= 1
+            elements.insert(index, {'tag': 'div', 'text': {'tag': 'plain_text', 'content': text}})
+        try:
+            names = mention_names(card)
+        except Exception:
+            logger.warning('event=ttft_phone.merge_names_unavailable maid=%s', maid)
+            names = {}
+        plain_mentions(elements, names)
+        card.setdefault('config', {})['update_multi'] = True
+        content = json.dumps(card, ensure_ascii=False)
+        feishu_client.patch_message(mid, content)
+        with db_cursor() as (conn, cursor):
+            cursor.execute('UPDATE alert_data SET card_content=%s WHERE id=%s AND message_id=%s',
+                           (content, maid, mid))
+            conn.commit()
+        return 'updated'
+
+
+def reply(feishu_client, state):
     """话题重试只调用飞书，始终使用原 P0 消息 ID 和相同的去重 UUID。"""
+    if state.get('merged'):
+        raise ValueError('合并卡片不可发送话题回复')
     message_id = state['message_id']
     color, title, result = _RESULTS[state['delivery']]
-    lines = ['本条告警已合并至同一故障。'] if merged else []
-    if not merged:
-        alerts = (state.get('data') or {}).get('alerts') or []
-        if alerts:
-            labels = alerts[0].get('labels') or {}
-            name = labels.get('alertname')
-            if name:
-                lines.append(name)
-            scope = ' · '.join(labels[k] for k in ('model', 'ep') if labels.get(k))
-            if scope:
-                lines.append(scope)
-        lines.append(state['evidence'])
+    lines = []
+    alerts = (state.get('data') or {}).get('alerts') or []
+    if alerts:
+        labels = alerts[0].get('labels') or {}
+        name = labels.get('alertname')
+        if name:
+            lines.append(name)
+        scope = ' · '.join(labels[k] for k in ('model', 'ep') if labels.get(k))
+        if scope:
+            lines.append(scope)
+    lines.append(state['evidence'])
     lines.extend([result, '本轮故障恢复前不再重复拨号。', f"MAID {state['maid']}"])
     card = {
         'header': {'template': color, 'title': {'tag': 'plain_text', 'content': title}},

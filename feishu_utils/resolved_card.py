@@ -3,6 +3,7 @@ import copy
 import html
 import json
 import re
+import threading
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -10,6 +11,12 @@ from db.pool import db_cursor
 
 _AT = re.compile(r'<at\s+id=["\']([^"\']+)["\'][^>]*>(.*?)</at>', re.DOTALL)
 _SHANGHAI = ZoneInfo('Asia/Shanghai')
+_CARD_LOCKS = [threading.Lock() for _ in range(128)]
+
+
+def card_update_lock(maid):
+    """单副本内串行同一 MAID 的换卡、合并标注和恢复，避免旧快照覆盖新卡。"""
+    return _CARD_LOCKS[hash(maid) % len(_CARD_LOCKS)]
 
 
 def mention_names(card):
@@ -47,6 +54,25 @@ def _timestamp(value):
         return None
 
 
+def plain_mentions(node, names, *, resolved=False):
+    """原地更新时保留人员姓名，不通过 PATCH 重新 @ 值班人。"""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == 'content' and isinstance(value, str):
+                value = _AT.sub(lambda m: html.escape(names.get(m.group(1)) or m.group(2) or m.group(1)), value)
+                if resolved:
+                    value = (value.replace('📢 通知人员：', '原通知人员：')
+                             .replace('📢 通知：', '原通知人员：')
+                             .replace('📝 描述：', '📝 触发时描述：')
+                             .replace('当前成功率', '触发时成功率'))
+                node[key] = value
+            else:
+                plain_mentions(value, names, resolved=resolved)
+    elif isinstance(node, list):
+        for item in node:
+            plain_mentions(item, names, resolved=resolved)
+
+
 def build_resolved_card(original, raw_alerts, names):
     """保留触发快照；聚合卡片展示首个触发到最后恢复的持续时长。"""
     card = copy.deepcopy(original)
@@ -57,22 +83,7 @@ def build_resolved_card(original, raw_alerts, names):
     if title.startswith('✅ 已恢复｜'):
         return json.dumps(card, ensure_ascii=False)
 
-    def plain_mentions(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == 'content' and isinstance(value, str):
-                    value = _AT.sub(lambda m: html.escape(names.get(m.group(1)) or m.group(2) or m.group(1)), value)
-                    node[key] = (value.replace('📢 通知人员：', '原通知人员：')
-                                 .replace('📢 通知：', '原通知人员：')
-                                 .replace('📝 描述：', '📝 触发时描述：')
-                                 .replace('当前成功率', '触发时成功率'))
-                else:
-                    plain_mentions(value)
-        elif isinstance(node, list):
-            for item in node:
-                plain_mentions(item)
-
-    plain_mentions(card['elements'])
+    plain_mentions(card['elements'], names, resolved=True)
     card['header']['template'] = 'green'
     card['header']['title']['content'] = '✅ 已恢复｜' + title.removeprefix('🔔 ').strip()
     card.setdefault('config', {})['update_multi'] = True

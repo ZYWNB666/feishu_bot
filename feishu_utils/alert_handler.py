@@ -14,6 +14,7 @@ import json
 import logging
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from config.config import Config
@@ -253,7 +254,7 @@ from alerts_format.savedb import (
 )
 from feishu_utils.event_handler import alert_to_feishu
 from feishu_utils.alert_card_biz import build_biz_firing_card
-from feishu_utils.resolved_card import build_resolved_card, mention_names
+from feishu_utils.resolved_card import build_resolved_card, card_update_lock, mention_names
 from feishu_utils import trend_gate
 
 logger = logging.getLogger(__name__)
@@ -833,12 +834,20 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
         _reset_night_phone_for_resolved(data, config_row.get('group_id', ''))
 
     # 解包 4-tuple（新签名）
-    alerts, severities, maid, grafana_urls = alert_data_api(
+    formatted = alert_data_api(
         data,
         config_row.get('project'),
         config_row.get('alertmanager_url'),
         group_id=config_row.get('group_id'),
     )
+    maid = formatted[2]
+    # TTFT 发送、恶化换卡和恢复与电话线程的卡片标注共用一把锁，不持有数据库事务。
+    with card_update_lock(maid) if maid and ttft_phone.matches(data) else nullcontext():
+        return _deliver_alert_card(data, config_row, alertname, feishu_client, formatted, mention_oncall)
+
+
+def _deliver_alert_card(data, config_row, alertname, feishu_client, formatted, mention_oncall):
+    alerts, severities, maid, grafana_urls = formatted
     if maid:
         data.setdefault('_route_maids', {})[config_row.get('group_id', '')] = maid
         set_maid(maid)
@@ -1068,12 +1077,9 @@ def _process_single_alert_config(data, config_row, alertname, feishu_client, *, 
             "alert message sent: maid=%s message_id=%s group_id=%s severity=%s incident_id=%s",
             maid, message_id, group_id, alert_severity, incident_id
         )
-        # 保存 message_id 供后续恢复更新/静默话题回复
-        if maid:
-            update_message_id(maid, message_id)
-            # 保存原始卡片 JSON，供认领更新和自定义时间选择后恢复卡片使用。
-            if content:
-                save_card_content(maid, content)
+        # ops 已在 alert_to_feishu 内写入消息 ID 和卡片快照。
+        if maid and content:
+            update_message_id(maid, message_id, content)
         if alert_severity == 'p0' and not is_phone_alert and ttft_phone.matches(data):
             try:
                 ttft_phone.record_p0(data, config_row, maid, message_id, sent_at)

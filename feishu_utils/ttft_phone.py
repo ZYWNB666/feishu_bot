@@ -120,7 +120,7 @@ def _schedule(state, when):
 
 
 def _queue(state, group, member, when):
-    # 话题回执独立于电话状态，即使恢复、下轮开始也可以重试旧消息。
+    # 触发卡回复话题，其余只更新原卡。沿用已有队列，让旧版积压的合并通知也走更新。
     mid = member['message_id']
     state['replies'][mid] = dict(message_id=mid, maid=member['maid'], episode=group['id'],
                                  group_id=member['group_id'], fingerprint=member['data']['alerts'][0]['fingerprint'],
@@ -316,23 +316,38 @@ def _dispatch(key, group, member, decision, now):
 def _replies(key, client):
     with _edit(key) as (state, _):
         now = time.time()
+        if not state['replies']:
+            return
+        active = {(g['id'], c['message_id']) for g in state['groups'].values()
+                  for m in g['members'].values() for c in m['cards'].values()}
+        for mid, item in list(state['replies'].items()):
+            if item['merged'] and (item['episode'], mid) not in active:
+                # 已恢复或已被新卡取代，不再标注。主卡话题回执仍允许独立重试。
+                del state['replies'][mid]
         pending = [copy.deepcopy(r) for r in state['replies'].values() if r['due'] <= now]
         for item in pending:
             state['replies'][item['message_id']]['due'] = now + 60
         for item in state['replies'].values():
             _schedule(state, item['due'])
-    for item in pending:
+    for item in sorted(pending, key=lambda r: r['merged']):
         # 兼容上线前已经在等待话题回执、只有 MAID 的记录。
         with log_context(maid=item['maid'], group_id=item.get('group_id', '-'),
                          fingerprint=item.get('fingerprint', '-')):
             try:
-                reply = ttft_delivery.reply(client, item, merged=item['merged'])
+                if item['merged']:
+                    result = ttft_delivery.patch_merged_card(client, item)
+                    logger.info('event=ttft_phone.merge_card maid=%s episode=%s message_id=%s result=%s',
+                                item['maid'], item['episode'], item['message_id'], result)
+                else:
+                    reply = ttft_delivery.reply(client, item)
+                    logger.info('event=ttft_phone.thread_reply maid=%s episode=%s reply=%s',
+                                item['maid'], item['episode'], reply)
                 with _edit(key) as (state, _):
                     state['replies'].pop(item['message_id'], None)
-                logger.info('event=ttft_phone.thread_reply maid=%s episode=%s reply=%s',
-                            item['maid'], item['episode'], reply)
             except Exception:
-                logger.exception('event=ttft_phone.thread_retry maid=%s episode=%s', item['maid'], item['episode'])
+                logger.exception('event=ttft_phone.%s maid=%s episode=%s message_id=%s',
+                                 'merge_card_retry' if item['merged'] else 'thread_retry',
+                                 item['maid'], item['episode'], item['message_id'])
 
 
 def _process(key, client):

@@ -495,8 +495,8 @@ def alert_to_feishu(feishu_client, alert_data, mentioned_user_list, group_id, al
         message_id = feishu_client.send("chat_id", group_id, "interactive", content)
 
         if maid and message_id:
-            from alerts_format.savedb import save_card_content
-            save_card_content(maid, content)
+            from alerts_format.savedb import update_message_id
+            update_message_id(maid, message_id, content)
 
         logger.info("✅ 已向群聊 %s 发送告警卡片消息, message_id=%s", group_id, message_id)
         if mentioned_user_list:

@@ -88,15 +88,15 @@ def save_dbdata(post_data, project, group_id=None):
         return None
 
 
-def update_message_id(maid: str, message_id: str) -> None:
-    """将飞书消息 ID 写入 alert_data，用于话题回复"""
+def update_message_id(maid: str, message_id: str, card_content: str = None) -> None:
+    """新消息与原卡快照一起替换，避免同 MAID 的新消息误用上一次发送的正文。"""
     if not maid or not message_id:
         return
     try:
         with db_cursor() as (conn, cursor):
             cursor.execute(
-                "UPDATE alert_data SET message_id = %s WHERE id = %s",
-                (message_id, maid)
+                "UPDATE alert_data SET message_id = %s, card_content = %s WHERE id = %s",
+                (message_id, card_content, maid)
             )
             conn.commit()
             logger.debug("已将 message_id=%s 写入 maid=%s", message_id, maid)

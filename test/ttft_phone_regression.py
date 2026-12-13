@@ -15,8 +15,10 @@ os.environ.setdefault('APP_ID', 'test')
 os.environ.setdefault('APP_SECRET', 'test')
 os.environ.setdefault('MYSQL_PASSWORD', 'test')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from alerts_format import flashcat_utils as flashcat
-from feishu_utils import alert_handler, ttft_phone as phone
+from alerts_format import flashcat_utils as flashcat, savedb
+from feishu_utils import alert_handler, resolved_card, ttft_phone as phone
+from feishu_utils.alert_card_biz import build_biz_firing_card
+from feishu_utils.resolved_card import build_resolved_card
 from utils import alert_trace
 
 
@@ -43,6 +45,8 @@ class PhoneEpisodeTests(unittest.TestCase):
             INSERT INTO alert_config VALUES (6, 'group', '42', NULL);
             CREATE TABLE alert_data (id PRIMARY KEY, group_id, message_id, card_content, incident_id);
             INSERT INTO alert_data VALUES ('maid', 'group', 'mid', NULL, NULL);
+            CREATE TABLE feishu_users (open_id, name);
+            INSERT INTO feishu_users VALUES ('ou_user', '值班同事');
         """)
 
         @contextmanager
@@ -58,6 +62,8 @@ class PhoneEpisodeTests(unittest.TestCase):
             return self.stack.enter_context(patch.object(owner, name, **kwargs))
         mock(phone, 'db_cursor', new=db_cursor)
         mock(phone.ttft_delivery, 'db_cursor', new=db_cursor)
+        mock(resolved_card, 'db_cursor', new=db_cursor)
+        mock(savedb, 'db_cursor', new=db_cursor)
         mock(phone.ttft_rules, 'refresh_catalog')
         mock(phone.ttft_rules, 'confirmed_normal', return_value=False)
         self.t0 = datetime(2026, 12, 4, 1, 20, 47, tzinfo=timezone.utc).timestamp()
@@ -93,9 +99,19 @@ class PhoneEpisodeTests(unittest.TestCase):
     def group(self):
         return next(iter(self.state()['groups'].values()))
 
-    def p0(self, seconds=0, message='mid', route=None):
+    def save_card(self, maid, group, message):
+        with alert_trace.log_context(maid=maid, group_id=group, fingerprint=self.data['alerts'][0]['fingerprint']):
+            card = build_biz_firing_card('TTFT P99', 'p0', self.data['alerts'],
+                                         {'generatorURL': 'https://grafana.test'}, maid, {}, ['ou_user'])
+        self.db.execute('INSERT OR REPLACE INTO alert_data(id,group_id,message_id,card_content) VALUES (?,?,?,?)',
+                        (maid, group, message, card))
+        return card
+
+    def p0(self, seconds=0, message='mid', route=None, maid='maid'):
         self.clock.return_value = self.t0 + seconds
-        phone.record_p0(self.data, route or self.route, 'maid', message, self.clock.return_value)
+        route = route or self.route
+        self.save_card(maid, route['group_id'], message)
+        phone.record_p0(self.data, route, maid, message, self.clock.return_value)
 
     def recover(self, seconds):
         self.clock.return_value = self.t0 + seconds
@@ -129,23 +145,24 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.integration.side_effect = probe
         self.send.side_effect = post
         self.client.reply_message.side_effect = thread
+        self.client.patch_message.side_effect = lambda mid, content: logger.info('patch %s', mid)
         with self.assertLogs(level='INFO') as logs:
             self.p0()
-            phone.record_p0(self.data, dict(self.route, group_id='group2'), 'other', 'mid2', self.t0)
+            self.p0(0, 'mid2', dict(self.route, group_id='group2'), 'other')
             self.tick(300)
             self.recover(350)
         self.assertTrue(all(r.maid in ('maid', 'other') for r in logs.records))
         self.assertTrue(all(r.fingerprint == 'fp' for r in logs.records))
         self.assertTrue(all(r.group_id == ('group' if r.maid == 'maid' else 'group2') for r in logs.records))
         for event, expected in [('preflight', 'maid'), ('post', 'maid'), ('thread mid', 'maid'),
-                                ('thread mid2', 'other')]:
+                                ('patch mid2', 'other')]:
             self.assertEqual([r.maid for r in logs.records if r.getMessage() == event], [expected])
         for event in ('dispatch', 'delivery'):
             record, = (r for r in logs.records if f'event=ttft_phone.{event} ' in r.getMessage())
             self.assertIn('related_maids=maid,other', record.getMessage())
-        for event in ('thread_reply', 'recovery'):
+        for event, expected in [('thread_reply', {'maid'}), ('merge_card', {'other'}), ('recovery', {'maid', 'other'})]:
             self.assertEqual({r.maid for r in logs.records if f'event=ttft_phone.{event} ' in r.getMessage()},
-                             {'maid', 'other'})
+                             expected)
         self.assertIsNone(alert_trace.current_maid())
 
     def test_failed_recheck_and_thread_retry_keep_card_maid(self):
@@ -163,14 +180,14 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.assertEqual([r.maid for r in logs.records], ['maid'])
         self.assertIsNone(alert_trace.current_maid())
 
-    def test_independent_timers_one_call_per_destination_and_thread_replies(self):
+    def test_independent_timers_one_call_one_thread_and_merged_card_updates(self):
         self.p0()
-        self.p0(90, 'second-group-card', route=dict(self.route, group_id='group2'))
+        self.p0(90, 'second-group-card', route=dict(self.route, group_id='group2'), maid='other')
         self.p0(180)
         original = copy.deepcopy(self.data)
         self.data['alerts'][0].update(generatorURL='https://grafana.test/alerting/grafana/p50/view',
                                       fingerprint='p50', startsAt=iso(self.t0 + 220))
-        self.p0(245, 'p50-card')
+        self.p0(245, 'p50-card', maid='p50')
         self.tick(299)
         self.send.assert_not_called()
         self.assertEqual(sorted(m['first_p0'] for m in self.group()['members'].values()), [self.t0, self.t0 + 245])
@@ -180,23 +197,130 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.tick(650)
         self.send.assert_called_once()
         self.assertEqual(self.group()['delivery'], 'sent')
-        self.assertEqual({c.args[0] for c in self.client.reply_message.call_args_list},
-                         {'mid', 'p50-card', 'second-group-card'})
+        self.assertEqual([c.args[0] for c in self.client.reply_message.call_args_list], ['mid'])
+        self.assertCountEqual([c.args[0] for c in self.client.patch_message.call_args_list],
+                              ['p50-card', 'second-group-card'])
         self.p0(660, 'worse')
         self.tick(665)
-        self.assertEqual(self.client.reply_message.call_count, 4)
+        self.assertEqual(self.client.reply_message.call_count, 1)
+        self.assertEqual(self.client.patch_message.call_count, 3)
+        self.assertEqual(self.client.patch_message.call_args.args[0], 'worse')
+        self.assertFalse(self.state()['replies'])
+        self.client.send.assert_not_called()
         self.recover(680)
         self.tick(850)
         self.assertEqual(len(self.group()['members']), 1)
         self.send.assert_called_once()
 
+    def test_only_the_actual_trigger_gets_a_thread_even_if_it_arrived_later(self):
+        self.p0()
+        self.data['alerts'][0].update(generatorURL='https://grafana.test/alerting/grafana/p95/view',
+                                      fingerprint='p95', startsAt=iso(self.t0 + 10))
+        self.p0(20, 'trigger-mid', maid='trigger-maid')
+        self.evaluate.side_effect = lambda data, *_: phone.ttft_rules.Decision(
+            data['alerts'][0]['fingerprint'] == 'p95', 'test', 'evidence')
+        self.tick(320)
+        self.send.assert_called_once()
+        self.client.reply_message.assert_called_once()
+        self.assertEqual(self.client.reply_message.call_args.args[0], 'trigger-mid')
+        self.client.patch_message.assert_called_once()
+        self.assertEqual(self.client.patch_message.call_args.args[0], 'mid')
+
+    def test_late_merge_updates_original_card_without_renotifying_and_survives_recovery(self):
+        self.p0()
+        self.tick(300)
+        self.p0(310, 'mid2', dict(self.route, group_id='group2'), 'other')
+        self.tick(315)
+        self.client.patch_message.assert_called_once()
+        mid, content = self.client.patch_message.call_args.args
+        self.assertEqual(mid, 'mid2')
+        self.assertEqual(self.db.execute("SELECT card_content FROM alert_data WHERE id='other'").fetchone()[0],
+                         content)
+        for word in ('已合并', 'Flashcat 已接收', '本轮不重复拨号', '值班同事', 'TTFT P99',
+                     'show_custom_silence', 'https://grafana.test', 'other'):
+            self.assertIn(word, content)
+        self.assertNotIn('<at ', content)
+        card = json.loads(content)
+        self.assertTrue(card['config']['update_multi'])
+        self.assertEqual(card['header']['template'], 'red')
+        merged = dict(maid='other', message_id='mid2', delivery='sent')
+        self.assertEqual(phone.ttft_delivery.patch_merged_card(self.client, merged), 'unchanged')
+        recovered = build_resolved_card(card, self.recover(340)['alerts'], {})
+        self.assertEqual(recovered.count('已合并'), 1)
+        self.db.execute("UPDATE alert_data SET card_content=? WHERE id='other'", (recovered,))
+        self.assertEqual(phone.ttft_delivery.patch_merged_card(self.client, merged), 'resolved')
+        self.client.patch_message.assert_called_once()
+        self.client.reply_message.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_old_merged_queue_retries_only_patch_without_group_metadata(self):
+        self.p0()
+        self.tick(300)
+        self.p0(305, 'worse')
+        with phone._edit(phone._scope(self.data)) as (state, _):
+            item = state['replies']['worse']
+            del item['group_id'], item['fingerprint']
+        self.client.patch_message.side_effect = TimeoutError()
+        with self.assertLogs(level='ERROR') as logs:
+            self.tick(310)
+        self.assertIn('event=ttft_phone.merge_card_retry maid=maid', logs.output[0])
+        self.assertIn('worse', self.state()['replies'])
+        self.client.patch_message.side_effect = None
+        self.tick(371)
+        self.assertFalse(self.state()['replies'])
+        self.assertEqual([c.args[0] for c in self.client.patch_message.call_args_list], ['worse', 'worse'])
+        self.client.reply_message.assert_called_once()
+        self.client.send.assert_not_called()
+        self.send.assert_called_once()
+
+    def test_merged_retry_cannot_overwrite_new_message_or_recovery(self):
+        self.p0()
+        self.tick(300)
+        self.p0(310, 'worse')
+        self.client.patch_message.side_effect = TimeoutError()
+        with self.assertLogs(level='ERROR'):
+            self.tick(315)
+        original = self.save_card('maid', 'group', 'new-mid')
+        self.tick(380)
+        self.assertEqual(self.db.execute("SELECT card_content FROM alert_data WHERE id='maid'").fetchone()[0],
+                         original)
+        self.assertFalse(self.state()['replies'])
+        self.p0(390, 'new-mid')
+        self.recover(391)
+        self.tick(395)
+        self.assertFalse(self.state()['replies'])
+        self.client.patch_message.assert_called_once()
+        self.client.reply_message.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_ops_card_uses_real_outcome_without_claiming_a_call_was_received(self):
+        item = dict(maid='maid', message_id='mid')
+        card = {'header': {'title': {'content': 'TTFT [P0]'}}, 'elements': [
+            {'tag': 'div', 'text': {'tag': 'lark_md', 'content': '指标详情'}}, {'tag': 'hr'},
+            {'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': '发送时间'}]},
+            {'tag': 'action', 'actions': [{'tag': 'button', 'value': 'silence'}]}]}
+        self.client.get_message.return_value = {'body': {'content': json.dumps(card)}}
+        for outcome, word in [('unconfirmed', '未确认'), ('rejected', '已拒绝')]:
+            phone.ttft_delivery.patch_merged_card(self.client, dict(item, delivery=outcome))
+            mid, content = self.client.patch_message.call_args.args
+            self.assertEqual(mid, 'mid')
+            self.assertEqual(content.count('已合并'), 1)
+            self.assertIn(word, content)
+            self.assertIn('silence', content)
+            self.assertNotIn('已接收', content)
+        self.client.get_message.assert_called_once_with('mid')
+        self.client.reply_message.assert_not_called()
+        self.send.assert_not_called()
+
     def test_unique_phone_routes_do_not_suppress_one_another(self):
         self.db.execute("INSERT INTO alert_config VALUES (7, 'another', '77', NULL)")
         self.p0()
-        self.p0(5, 'mid2', dict(id=7, group_id='another', flashcat_channel_id='77'))
+        self.p0(5, 'mid2', dict(id=7, group_id='another', flashcat_channel_id='77'), 'other')
         self.tick(310)
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(len(self.state()['groups']), 2)
+        self.assertEqual(self.client.reply_message.call_count, 2)
+        self.client.patch_message.assert_not_called()
         self.recover(360)
         self.assertTrue(all(not g['members'] for g in self.state()['groups'].values()))
 
@@ -208,6 +332,7 @@ class PhoneEpisodeTests(unittest.TestCase):
         self.integration.assert_not_called()
         self.send.assert_not_called()
         self.client.reply_message.assert_not_called()
+        self.client.patch_message.assert_not_called()
 
     def test_upgrade_does_not_redial_legacy_hy4(self):
         prior = dict(first_p0=self.t0, active_since=self.t0, source_start=self.t0-60,
@@ -379,13 +504,14 @@ class PhoneEpisodeTests(unittest.TestCase):
         with ExitStack() as stack:
             formatted = stack.enter_context(patch.object(alert_handler, 'alert_data_api'))
             stack.enter_context(patch.object(alert_handler, 'build_biz_firing_card', return_value='card'))
-            stack.enter_context(patch.object(alert_handler, 'update_message_id'))
-            stack.enter_context(patch.object(alert_handler, 'save_card_content'))
             for severity, mid in [('p1', 'some-card'), ('p0', ''), ('p0', 'mid')]:
                 formatted.return_value = ([], [severity], 'maid', {})
                 self.client.send.return_value = mid
                 alert_handler._process_single_alert_config(self.data, self.route, 'TTFT', self.client)
                 self.assertEqual(bool(self.state()), severity == 'p0' and bool(mid))
+                expected = mid or 'some-card'
+                self.assertEqual(self.db.execute("SELECT message_id,card_content FROM alert_data WHERE id='maid'").fetchone(),
+                                 (expected, 'card'))
 
 
 class FlashcatReceiptTests(unittest.TestCase):

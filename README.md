@@ -715,9 +715,11 @@ feishu_bot/
   所有成员恢复后，按源事件时间确认连续恢复 120 秒，下次 P0 建立新一轮。
 - 路由预检失败可以重试。发起电话前持久化占位，超时、拒绝、进程退出都不会触发第二次电话调用。
   如果提交占位后在发请求前退出，可能漏拨。未确认或拒绝时按话题提示人工核对 Flashcat。
-  每个相关群的当前 P0 卡片分别收到话题回复，失败时仅重试飞书，使用同一个去重 UUID。
+  只有实际触发电话请求的 P0 卡片收到一次话题回复，回复重试沿用同一去重 UUID。
+  同一故障中其余 P0 卡片（包括后来加入的卡片）只在原卡标注合并状态及 Flashcat 回执。
+  标注不会再次 @ 人，失败仅重试原卡更新，不补发话题或拨号。已恢复或被替换的卡片停止重试。
 - 通过 MAID 检索 `event=ttft_phone.register`、`merge`、`evaluate`、`dispatch`、`delivery`、
-  `thread_reply`、`recovery`，按 `episode` 关联同轮各卡片。
+  `thread_reply`、`merge_card`、`merge_card_retry`、`recovery`，按 `episode` 关联同轮各卡片。
   回退旧版前通过环境设置 `HY4_TTFT_PHONE_ENABLED=false`，旧版无法识别 v2 去重状态，避免在途事件重复拨号。
 
 ### TTFT 调试群
