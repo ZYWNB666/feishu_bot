@@ -169,6 +169,19 @@ class DebugTests(unittest.TestCase):
         self.client.send.assert_called_once()
         self.assertIn(MAID, self.client.send.call_args.args[3])
 
+    def test_phone_card_uses_actual_wait_and_displays_short_window(self):
+        for q, minutes in ((0.5, 7), (0.95, 7), (0.99, 10), (0.8, 7)):
+            rule = Mock(quantile=q, compound=False)
+            with self.subTest(q=q), patch.object(debug.ttft_rules, 'catalog_rule', return_value=rule):
+                text = debug._card('phone', MAID, payload(), time.time(), '测试')
+                self.assertIn(f'普通升级等待 {minutes} 分钟', text)
+                self.assertIn('快速升级等待 5 分钟', text)
+                self.assertIn('90 秒', text)
+        with patch.object(debug.ttft_rules, 'catalog_rule', return_value=Mock(compound=True, quantile=0.99)):
+            text = debug._card('phone', MAID, payload(), time.time(), '测试')
+            self.assertIn('快速升级等待 5 分钟', text)
+            self.assertNotIn('普通升级', text)
+
     def test_retry_after_60_seconds_reuses_uuid_then_stops(self):
         self.phones.return_value = [phone()]
         self.client.send.side_effect = [TimeoutError(), 'om_debug']

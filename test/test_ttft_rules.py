@@ -43,6 +43,8 @@ class RuleTests(unittest.TestCase):
         self.live = {'uid': 'r', 'health': 'ok', 'alerts': [self.instance], 'state': 'firing',
                      'lastEvaluation': iso(self.now - 10)}
         self.values = [5, 6]
+        self.recent = [5, 6]
+        self.recent_traffic = [300, 300]
         self.traffic = [1000, 1000]
         self.slow = [0, 0]
         p = self.stack.enter_context
@@ -71,13 +73,22 @@ class RuleTests(unittest.TestCase):
 
     def samples(self, query, start, end, step):
         self.assertEqual((self.now - 60, self.now - 30, 30), (start, end, step))
-        if query == self.query['model']['expr']:
+        if query == self.query['model']['expr'] or query == getattr(self, 'original', None):
             values, labels = self.values, self.dimensions
+        elif 'histogram_quantile' in query:
+            self.assertIn('[90s]', query)
+            values, labels = self.recent, self.dimensions
         else:
             self.assertIn('resets(', query)
             self.assertIn('timestamp(', query)
             self.assertIn('tenant="t"', query)
-            if 'ignoring(le)' in query:
+            if '[90s]' in query:
+                self.assertIn('magik_model_ttft_ms_count', query)
+                self.assertIn('le="+Inf"', query)
+                self.assertIn('min(timestamp(magik_model_ttft_ms_bucket', query)
+                self.assertIn('max(resets(magik_model_ttft_ms_bucket', query)
+                values = self.recent_traffic
+            elif 'ignoring(le)' in query:
                 self.assertIn('100000', query)
                 self.assertIn('[2m]', query)
                 values = self.slow
@@ -88,7 +99,7 @@ class RuleTests(unittest.TestCase):
             labels = {}
         return [{'metric': labels, 'values': list(zip((start, end), values))}]
 
-    def evaluate(self, age=300, **kwargs):
+    def evaluate(self, age=420, **kwargs):
         return rules.evaluate(self.data, self.now - age, self.now, **kwargs)
 
     def test_kimi_keep_firing_replay_below_recovery_and_crossing(self):
@@ -108,22 +119,113 @@ class RuleTests(unittest.TestCase):
 
     def test_fast_paths_are_independent(self):
         self.values = [8, 9]
-        self.assertFalse(self.evaluate(179).eligible)
-        self.assertEqual(self.evaluate(180).reason, 'relative')
+        self.recent = [8, 8]
+        self.assertFalse(self.evaluate(299).eligible)
+        self.vm.assert_not_called()
+        self.assertEqual(self.evaluate(300).reason, 'relative')
+        self.recent = [8, 7.99]
+        self.assertFalse(self.evaluate(300).eligible)
         self.values = [7, 9]
         self.slow = [100, 99]
-        self.assertFalse(self.evaluate(180).eligible)
+        self.assertFalse(self.evaluate(300).eligible)
         self.slow = [100, 100]
-        self.assertEqual(self.evaluate(180).reason, 'absolute')
+        self.assertEqual(self.evaluate(300).reason, 'absolute')
         self.assertFalse(self.evaluate(active_since=self.now - 59).eligible)
+
+    def test_normal_wait_and_recent_volume_for_every_quantile_including_default(self):
+        for quantile in ('0.50', '0.90', '0.95', '0.80'):
+            with self.subTest(q=quantile):
+                self.query['model']['expr'] = histogram(quantile)
+                self.recent_traffic = [20, 20]
+                self.assertFalse(self.evaluate(419).eligible)
+                self.assertTrue(self.evaluate(420).eligible)
+                self.recent_traffic = [19, 20]
+                self.assertEqual(self.evaluate(420).reason, 'insufficient_recent_traffic')
 
     def test_p99_sample_floor_and_independent_timer(self):
         self.query['model']['expr'] = histogram('0.99')
-        self.assertFalse(self.evaluate(479).eligible)
+        self.assertFalse(self.evaluate(599).eligible)
         self.traffic = [299, 300]
-        self.assertFalse(self.evaluate(480).eligible)
+        self.assertFalse(self.evaluate(600).eligible)
         self.traffic = [300, 300]
-        self.assertTrue(self.evaluate(480).eligible)
+        self.recent_traffic = [100, 99]
+        self.assertFalse(self.evaluate(600).eligible)
+        self.recent_traffic = [100, 100]
+        self.assertTrue(self.evaluate(600).eligible)
+
+    def test_recovery_in_either_recent_snapshot_pauses_all_paths_without_rearming(self):
+        self.values = [8, 9]
+        self.slow = [102, 105]
+        for age in (300, 420):
+            for pair in ([4, 8], [9, 3.8], [1, 2], [8], [9, 'NaN'], [], [8, 'Inf']):
+                with self.subTest(age=age, pair=pair):
+                    self.recent = pair
+                    decision = self.evaluate(age)
+                    self.assertFalse(decision.eligible)
+                    self.assertFalse(decision.recovered)
+        self.recent = [8, 9]
+        self.recent_traffic = []
+        self.assertFalse(self.evaluate(300).eligible)
+        self.recent_traffic = [50, 51]
+        self.assertTrue(self.evaluate(300).eligible)
+
+    def test_kimi_p95_rolling_window_lag_after_short_window_recovers(self):
+        self.query['model']['expr'] = histogram('0.95')
+        self.evaluator['params'] = [25]
+        self.values = [108.6, 110.7]
+        self.recent = [13.6, 17.1]
+        self.recent_traffic = [988, 951]
+        decision = self.evaluate(600)
+        self.assertEqual(decision.reason, 'recent_below_threshold')
+        self.assertFalse(decision.recovered)
+        self.assertFalse(decision.eligible)
+
+    def test_recent_samples_must_match_dimension_and_both_evaluation_times(self):
+        for stale, wrong_ep in ((True, False), (False, True)):
+            def samples(query, start, end, step):
+                result = self.samples(query, start, end, step)
+                if 'histogram_quantile' in query and '[90s]' in query:
+                    if stale:
+                        result[0]['values'][1] = (end - 30, 6)
+                    if wrong_ep:
+                        result[0]['metric'] = dict(self.dimensions, ep='another')
+                return result
+            self.vm.side_effect = samples
+            self.assertEqual(self.evaluate().reason, 'unavailable')
+
+    def test_recent_expression_changes_only_ttft_rate_windows(self):
+        for window in ('1m', '5m', '10m', '90s'):
+            h = histogram('0.99').replace('[5m]', f'[{window}]')
+            guard = ' and on(tenant,model,ep) (sum by(tenant,model,ep)(increase(magik_model_ttft_ms_count[5m])) >= 100)'
+            expr = f'({h}) and on(tenant,model,ep) (({h}) <= 120)'
+            self.assertEqual(rules.recent_expression(expr + guard), expr.replace(f'[{window}]', '[90s]') + guard)
+        with self.assertRaises(ValueError):
+            rules.recent_expression(histogram().replace('rate(', 'irate('))
+        with self.assertRaises(ValueError):
+            rules.recent_expression(histogram() + ' + magik_model_ttft_ms_bucket')
+
+    def test_dual_window_never_substitutes_short_peak_for_business_condition(self):
+        self.original = histogram('0.95')
+        guard = (' and on (tenant, model, ep) (sum by (tenant, model, ep) '
+                 '(increase(magik_model_ttft_ms_count{tenant="t",model="m",ep="e"}[90s])) >= 100)')
+        short = histogram('0.95').replace('[5m]', '[90s]') + guard
+        self.query['model']['expr'] = (f'max without (ttft_window) (({self.original}) or '
+                                       f'label_replace(({short}), "ttft_window", "90s", "", ""))')
+        rule = rules._parse(self.item)
+        self.assertEqual(rule.expression, self.original)
+        self.assertFalse(rule.traffic_guard)
+        self.values = [3, 4]
+        self.recent = [12, 13]
+        self.assertEqual(self.evaluate().reason, 'metric_below_threshold')
+        self.assertEqual(self.vm.call_args.args[0], self.original)
+        self.values = [5, 6]
+        self.traffic = [99, 100]
+        self.assertFalse(self.evaluate().eligible)
+        self.traffic = [100, 100]
+        self.recent_traffic = [99, 100]
+        self.assertFalse(self.evaluate().eligible)
+        self.recent_traffic = [100, 100]
+        self.assertTrue(self.evaluate().eligible)
 
     def test_model_aggregate_with_tpm_keeps_native_datasource_and_scope(self):
         self.query['datasourceUid'] = 'local'
@@ -135,7 +237,10 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(self.evaluate().eligible)
         self.vm.assert_not_called()
         self.assertNotIn('ep=', self.fetch.call_args.kwargs['params']['query'])
-        self.assertIn('magik_model_prompt_tokens_total', self.fetch.call_args_list[-2].kwargs['params']['query'])
+        recent = self.fetch.call_args_list[-2].kwargs['params']['query']
+        self.assertIn('magik_model_prompt_tokens_total[5m]', recent)
+        self.assertIn('[90s]', recent)
+        self.assertNotIn('ep=', recent)
 
     def test_catalog_discovery_and_compound_does_not_treat_counts_as_latency(self):
         self.alert['labels']['alertname'] = '流量洪峰'
@@ -150,7 +255,15 @@ class RuleTests(unittest.TestCase):
         rules.refresh_catalog()
         self.fetch.assert_called_once()
         self.assertTrue(rules.matches(self.data))
-        self.assertIn('洪峰', self.evaluate(180).evidence)
+        self.assertFalse(self.evaluate(299).eligible)
+        self.recent = [10001, 10002]
+        self.assertIn('洪峰', self.evaluate(300).evidence)
+        recent = self.vm.call_args_list[-2].args[0]
+        self.assertIn('{new_session="true"}[5m]', recent)
+        self.assertIn('[90s]', recent)
+        self.assertIn('> 30', recent)
+        self.recent = []
+        self.assertFalse(self.evaluate(300).eligible)
         self.alert['labels']['severity'] = 'phone'
         self.assertFalse(rules.matches(self.data))
 

@@ -62,6 +62,73 @@ def tearDownModule():
         guard.stop()
 
 
+class TTFTTimingTests(unittest.TestCase):
+    long = KIMI.replace('0.50', '0.95')
+    short = long.replace('[5m]', '[90s]')
+
+    @staticmethod
+    def dual(original, recent):
+        return (f'max without (ttft_window) (\n({original})\n'
+                f'or label_replace(({recent}), "ttft_window", "90s", "", "")\n)')
+
+    def decide(self, expression, points, count=200, *, severity='p0', elapsed=0, wait=180, direction='higher_worse'):
+        labels = dict(LABELS, ep='e', severity=severity)
+        data = {'alerts': [{'labels': labels, 'generatorURL': 'https://g/alerting/grafana/r/view'}]}
+        with patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
+             patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
+             patch.object(gate, '_load_rule', return_value=(expression, 45, 40, direction)), \
+             patch.object(gate, '_vm_query', return_value=[dict(metric=labels, values=points)]) as query, \
+             patch.object(gate, '_request_count', return_value=count), \
+             patch.object(gate, '_latency_decision', side_effect=lambda decision, *args: decision) as grade, \
+             patch.object(gate.time, 'time', return_value=NOW):
+            result = gate.decide(data, NOW-elapsed, gate.TrendPolicy(request_metric='auto', observe_seconds=wait))
+            self.assertEqual(query.call_args.args[0], expression)
+            return result, grade.called
+
+    def test_dual_preserves_business_expression_and_matches_both_windows(self):
+        for original, recent in ((self.long, self.short),
+                                 (self.long.split('and on')[0].replace('0.95', '0.99').replace('5m', '10m'),
+                                  self.short.replace('0.95', '0.99'))):
+            dual = self.dual(original, recent)
+            self.assertEqual(impact.original_ttft_expression(dual), original.strip())
+            self.assertEqual(impact.parse_histogram(dual, LABELS), impact.parse_histogram(original, LABELS))
+        for recent in (self.short.replace('0.95', '0.99'), self.short.replace('model="m"', 'model="other"'),
+                       self.short.replace('/1000', ''), self.short.replace('90s', '3m'),
+                       self.short.replace('>= 100', '>= 10'), self.short.replace('ttft', 'tpot')):
+            with self.subTest(recent=recent), self.assertRaises(ValueError):
+                impact.original_ttft_expression(self.dual(self.long, recent))
+
+    def test_critical_can_emit_at_first_fresh_point_and_after_p1(self):
+        dual = self.dual(self.long, self.short)
+        for value in (45.01, 57.4, 167.39):
+            result, graded = self.decide(dual, [(NOW-30, value)])
+            self.assertFalse(graded)
+            self.assertEqual((result.action, result.urgent, result.notification_severity), ('send', True, 'p0'))
+            self.assertFalse(gate.suppress_p1_notification(result, {'payload': {'_trend_p1_observed': True}}))
+            self.assertTrue(gate.oncall_mention_policy(result))
+
+    def test_critical_does_not_page_on_old_missing_or_recovered_points(self):
+        dual = self.dual(self.long, self.short)
+        for points, count, action in (([], 200, 'observe'), ([(NOW-46, 51)], 200, 'observe'),
+                                      ([(NOW, 51)], 0, 'observe'), ([(NOW, 51)], 19, 'observe'),
+                                      ([(NOW, 45)], 200, 'observe'), ([(NOW, 39)], 200, 'cancel')):
+            result, graded = self.decide(dual, points, count)
+            self.assertFalse(graded)
+            self.assertEqual(result.action, action)
+            self.assertIsNone(result.notification_severity)
+
+    def test_ordinary_ttft_uses_60s_limit_and_keeps_impact_grading(self):
+        points = [(t, 46) for t in range(NOW-180, NOW+1, 15)]
+        dual = self.dual(self.long, self.short)
+        for expression, severity, elapsed, wait, action in (
+                (self.long, 'p0', 59, 180, 'observe'), (self.long, 'p0', 60, 180, 'send'),
+                (self.long, 'p1', 30, 30, 'send'), (dual, 'p1', 30, 180, 'observe'),
+                (self.long.replace('ttft', 'tpot'), 'p0', 60, 180, 'observe')):
+            result, graded = self.decide(expression, points, severity=severity, elapsed=elapsed, wait=wait)
+            self.assertEqual(result.action, action)
+            self.assertTrue(graded)
+
+
 class ImpactAlgorithmTests(unittest.TestCase):
     def setUp(self):
         self.spec = impact.parse_histogram(EXPR, LABELS)

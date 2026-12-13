@@ -87,8 +87,10 @@ def _card(stage, maid, data, started, reason):
     if not observing:
         rule = ttft_rules.catalog_rule(uid)
         if rule:
-            seconds = ttft_rules.FAST_SECONDS if rule.compound else ttft_rules.POLICIES.get(rule.quantile, (300, 50))[0]
-            fields.append(f'普通升级等待 {seconds // 60} 分钟，快速升级等待 {ttft_rules.FAST_SECONDS // 60} 分钟')
+            seconds = ttft_rules.POLICIES.get(rule.quantile, ttft_rules.DEFAULT_POLICY)[0]
+            wait = '' if rule.compound else f'普通升级等待 {seconds // 60} 分钟，'
+            fields.append(f'{wait}快速升级等待 {ttft_rules.FAST_SECONDS // 60} 分钟')
+            fields.append(f'拨号前复核原规则和最近 {ttft_rules.RECENT_SECONDS} 秒窗口，连续两次超标才升级。')
     fields.extend([reason[:230], f'规则 {uid}', f'MAID {maid}'])
     return json.dumps({
         'header': {'template': 'blue' if observing else 'orange',

@@ -29,6 +29,7 @@ from feishu_utils import latency_impact
 
 logger = logging.getLogger(__name__)
 HIGHER_RISE_WINDOW_SECONDS = 90
+TTFT_OBSERVE_LIMIT_SECONDS = 60
 _rule_cache = {}
 _rule_cache_lock = threading.Lock()
 _state_locks = [threading.Lock() for _ in range(128)]
@@ -204,7 +205,7 @@ def policy_for_route(config_row, data):
     policy = (get_policy(config_row) if config_row.get('trend_policy') is not None
               else global_policy())
     matched = policy_matches(policy, data)
-    logger.info('event=trend.route.select rule_uid=%s config_id=%s source=%s matched=%s observe_seconds=%s',
+    logger.info('event=trend.route.select rule_uid=%s config_id=%s source=%s matched=%s configured_observe_seconds=%s',
                 rule_uid(data), config_row.get('id'),
                 'route' if config_row.get('trend_policy') is not None else Config.TREND_GATE_MODE,
                 matched, policy.observe_seconds if policy else None)
@@ -450,7 +451,9 @@ def _load_rule(uid):
     expression = source['model']['expr']
     result = (expression, threshold, recovery_threshold, direction)
     with _rule_cache_lock:
-        _rule_cache[uid] = (now + 300, result)
+        # TTFT 与电话目录使用相同的刷新周期，避免规则变更后仍按旧表达式静默数分钟。
+        ttl = 60 if 'magik_model_ttft_ms_bucket' in expression else 300
+        _rule_cache[uid] = (now + ttl, result)
     return result
 
 
@@ -787,6 +790,20 @@ def classify(points, threshold, recovery_threshold, request_count, first_seen, n
     return Decision('observe', latest, '轻微越线，继续观察')
 
 
+def _critical_ttft(points, threshold, recovery, count, policy, now):
+    """严重档已由 Grafana 连续评估。仅复核新鲜度和有效流量，不再套用 P1 影响占比。"""
+    if (not points or not -5 <= now - points[-1][0] <= 45
+            or count < max(1, policy.min_requests)):
+        return Decision('observe', None, '严重档复查缺少新鲜指标或有效流量，等待复查')
+    value = points[-1][1]
+    if value > threshold:
+        return Decision('send', value, 'TTFT 严重档持续越线且请求量有效，立即通知',
+                        urgent=True, notification_severity='p0')
+    if value < recovery:
+        return Decision('cancel', value, 'TTFT 严重档已回落至恢复阈值以下')
+    return Decision('observe', value, 'TTFT 严重档未超过触发阈值，等待复查')
+
+
 def decide(data, first_seen, policy=None):
     """查询规则和指标。任何查询/解析失败交由调用方按原流程发送。"""
     uid = rule_uid(data)
@@ -797,6 +814,15 @@ def decide(data, first_seen, policy=None):
     request_metric = (_auto_request_metric(expression, direction) if policy.request_metric == 'auto'
                       else policy.request_metric)
     labels = data['alerts'][0].get('labels') or {}
+    critical = False
+    if direction == 'higher_worse' and 'magik_model_ttft_ms_bucket' in expression:
+        if policy.observe_seconds > TTFT_OBSERVE_LIMIT_SECONDS:
+            policy = replace(policy, observe_seconds=TTFT_OBSERVE_LIMIT_SECONDS)
+        # 显式双窗口严重档才直发。普通 P0 标签本身不豁免影响分级。
+        if (labels.get('severity') == 'p0'
+                and latency_impact.original_ttft_expression(expression) != expression):
+            latency_impact.parse_histogram(expression, labels)
+            critical = True
     now = time.time()
     started = time.monotonic()
     logger.info('event=trend.query.start rule_uid=%s counter=%s window_seconds=%s step_seconds=15',
@@ -805,9 +831,13 @@ def decide(data, first_seen, policy=None):
         _vm_query(expression, start=now - max(180, policy.slow_window_seconds + 60), end=now, step=15), labels
     )
     count = _request_count(labels, request_metric)
-    decision = classify(points, threshold, recovery_threshold, count, first_seen, now=now,
-                        policy=policy, direction=direction)
-    if Config.TREND_IMPACT_ENABLED and direction == 'higher_worse':
+    decision = (_critical_ttft(points, threshold, recovery_threshold, count, policy, now)
+                if critical else classify(points, threshold, recovery_threshold, count, first_seen,
+                                          now=now, policy=policy, direction=direction))
+    if critical:
+        logger.info('event=trend.ttft_critical rule_uid=%s action=%s value=%s threshold=%s requests=%s',
+                    uid, decision.action, decision.value, threshold, count)
+    elif Config.TREND_IMPACT_ENABLED and direction == 'higher_worse':
         # 原序列/计数不足不进入降级路径；失败由调用方立即走原通知规则。
         if decision.reason != '指标样本不足，按原流程发送':
             try:

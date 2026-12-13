@@ -17,11 +17,16 @@ from feishu_utils import latency_impact, trend_gate
 logger = logging.getLogger(__name__)
 
 CHECK_SECONDS = 30
-FAST_SECONDS = 180
+FAST_SECONDS = 300
+RECENT_SECONDS = 90
 # 分位数 -> 首张 P0 后等待时间、5 分钟最低请求量。显式业务流量条件优先。
-POLICIES = {0.50: (300, 30), 0.90: (300, 50), 0.95: (300, 100), 0.99: (480, 300)}
+DEFAULT_POLICY = (420, 50)
+POLICIES = {0.50: (420, 30), 0.90: DEFAULT_POLICY, 0.95: (420, 100), 0.99: (600, 300)}
 _TITLE = re.compile(r'ttft|首响|首字延迟|time[_ -]to[_ -]first[_ -]token', re.I)
 _BUCKET = re.compile(r'(?<![\w:])magik_model_ttft_ms_bucket\b')
+_BUCKET_RATE = re.compile(
+    r'(\brate\s*\(\s*magik_model_ttft_ms_bucket\s*(?:\{(?:[^"{}]|"(?:\\.|[^"\\])*")*\})?\s*)'
+    r'\[\s*\d+[smhdw]\s*\](?=\s*\))')
 _QUANTILE = re.compile(r'histogram_quantile\s*\(\s*(0?\.\d+)\s*,')
 _ERRORS = (requests.RequestException, KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError)
 _RULES = '/api/v1/provisioning/alert-rules'
@@ -50,6 +55,7 @@ class Rule:
     quantile: float
     compound: bool
     traffic_guard: bool
+    recent_minimum: int
 
 
 def _grafana(path, params=None, *, proxy=False):
@@ -67,7 +73,8 @@ def _parse(item):
     if condition.get('type') != 'threshold':
         return None
     source = queries[condition['expression']]
-    expr = source['model'].get('expr') or ''
+    original = source['model'].get('expr') or ''
+    expr = latency_impact.original_ttft_expression(original)
     evaluator = condition['conditions'][0]['evaluator']
     if evaluator['type'] != 'gt' or not _BUCKET.search(expr):
         return None
@@ -76,12 +83,17 @@ def _parse(item):
     datasource = source.get('datasourceUid')
     if not quantile or not datasource or not math.isfinite(threshold) or threshold < 0:
         return None
+    q = float(quantile[1])
+    if not 0 < q < 1:
+        return None
     # 新会话洪峰 AND TTFT 返回新会话数。不能把这个值当成秒数与 0 做倍数比较。
     compound = threshold == 0 and 'magik_model_response_total' in expr and 'new_session' in expr
     if not compound and threshold <= 0:
         return None
     guarded = compound or 'magik_model_ttft_ms_count' in expr or 'magik_model_prompt_tokens_total' in expr
-    return Rule(datasource, expr, threshold, float(quantile[1]), compound, guarded)
+    # 双窗短支已明确要求 90 秒至少 100 条，不能据此跳过长窗的独立流量门槛。
+    recent_minimum = max(100 if original != expr else 20, math.ceil(1 / (1 - q)))
+    return Rule(datasource, expr, threshold, q, compound, guarded, recent_minimum)
 
 
 def refresh_catalog():
@@ -208,6 +220,29 @@ def _increase(source, window):
             f'and (resets({source}[{window}]) == 0))')
 
 
+def recent_expression(expression):
+    """仅替换 TTFT 直方图窗口，保留原有分档上界、流量、TPM 和新会话过滤。"""
+    updated, count = _BUCKET_RATE.subn(r'\g<1>[' + str(RECENT_SECONDS) + 's]', expression)
+    if not count or count != len(_BUCKET.findall(expression)):
+        raise ValueError('unsupported TTFT histogram window')
+    return updated
+
+
+def _recent_volume(rule, selector, times):
+    """复核分位数需要足够的近期观测。原 5m 门槛和短窗有效性独立判断。"""
+    count = 'magik_model_ttft_ms_count{' + selector + '}'
+    buckets = 'magik_model_ttft_ms_bucket{' + selector + '}'
+    total = 'magik_model_ttft_ms_bucket{' + selector + ',le="+Inf"}'
+    window = f'[{RECENT_SECONDS}s]'
+    # 任何一条源序列停止采集或重置都暂停拨号，不能用其他实例掩盖。
+    fresh = ''.join(f' and (min(timestamp({source})) >= time() - 30)'
+                    f' and (max(resets({source}{window})) == 0)' for source in (count, buckets))
+    # 低流量返回 0，由调用方区分流量不足和采集缺失。
+    query = (f'sum(increase({count}{window}))'
+             f' * (sum(increase({total}{window})) >= bool {rule.recent_minimum})' + fresh)
+    return min(_samples(rule, query, times)) >= rule.recent_minimum
+
+
 def _slow_counts(rule, selector, times):
     # 逐序列配对后再求和。缺少精确 100 秒桶时不会把其全部流量误作慢请求。
     prefix = 'magik_model_ttft_ms_bucket{' + selector + ',le'
@@ -247,16 +282,24 @@ def evaluate(data, first_p0, now, active_since=None):
         requests_5m = min(_samples(rule, f'sum({traffic}) and (min(timestamp({total})) >= time() - 30)', times))
         if requests_5m <= 0:
             return Decision(False, 'no_traffic')
-        timeout, minimum = POLICIES.get(rule.quantile, (300, 50))
+        timeout, minimum = POLICIES.get(rule.quantile, DEFAULT_POLICY)
         volume_ok = rule.traffic_guard or requests_5m >= minimum
+        # 长窗口依旧越线时，最近流量可能已经恢复。暂停本轮，不解除事件锁。
+        recent_expr = recent_expression(rule.expression)
+        recent = values if recent_expr == rule.expression else _samples(rule, recent_expr, times, dimensions)
+        if min(recent) <= rule.threshold:
+            return Decision(False, 'recent_below_threshold')
+        if not _recent_volume(rule, selector, times):
+            return Decision(False, 'insufficient_recent_traffic')
         unit = '秒' if re.search(r'/\s*1000\b', rule.expression) else '毫秒'
-        evidence = (f'P0 已持续 {int(age)} 秒，连续两次复查达标。'
+        evidence = (f'P0 已持续 {int(age)} 秒，原规则和最近 {RECENT_SECONDS} 秒窗口连续两次复查达标。'
                     + ('新会话洪峰且首响劣化' if rule.compound else
-                       f'TTFT P{rule.quantile * 100:g} 当前 {values[-1]:.2f} {unit}，规则阈值 {rule.threshold:g} {unit}'))
+                       f'TTFT P{rule.quantile * 100:g} 原窗口 {values[-1]:.2f} {unit}，'
+                       f'短窗口 {recent[-1]:.2f} {unit}，规则阈值 {rule.threshold:g} {unit}'))
         if rule.compound or (age >= timeout and volume_ok):
             return Decision(True, 'persistent', evidence)
-        if volume_ok and min(values) >= 2 * rule.threshold:
-            return Decision(True, 'relative', evidence + '，持续达到阈值 2 倍')
+        if volume_ok and min(values + recent) >= 2 * rule.threshold:
+            return Decision(True, 'relative', evidence + '，两个窗口持续达到阈值 2 倍')
         slow = _slow_counts(rule, selector, times)
         if min(slow) >= 100:
             return Decision(True, 'absolute', evidence + f'，最近两分钟首响超过 100 秒约 {slow[-1]:.0f} 次')
