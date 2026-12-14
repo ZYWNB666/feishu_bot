@@ -217,8 +217,8 @@ def can_evaluate(policy, uid):
     if policy.request_metric != 'auto':
         return True
     try:
-        expression, _, _, direction = _load_rule(uid)
-        _auto_request_metric(expression, direction)
+        rule = _load_rule(uid)
+        _auto_request_metric(rule.expression, rule.direction)
         return True
     except Exception as error:
         logger.info('自动趋势判断不可用，按原流程发送: rule_uid=%s reason=%s', uid, error)
@@ -410,6 +410,15 @@ def normal_rule_evaluations(uids):
         return {}
 
 
+@dataclass(frozen=True)
+class TrendRule:
+    expression: str
+    threshold: float
+    recovery_threshold: float
+    direction: str
+    critical_ttft: bool = False
+
+
 def _load_rule(uid):
     now = time.monotonic()
     with _rule_cache_lock:
@@ -449,7 +458,8 @@ def _load_rule(uid):
     recovery_threshold = float((recovery.get('params') or [threshold])[0])
     source = next(x for x in body['data'] if x['refId'] == model['expression'])
     expression = source['model']['expr']
-    result = (expression, threshold, recovery_threshold, direction)
+    result = TrendRule(expression, threshold, recovery_threshold, direction,
+                       critical_ttft=latency_impact.critical_ttft_policy(body))
     with _rule_cache_lock:
         # TTFT 与电话目录使用相同的刷新周期，避免规则变更后仍按旧表达式静默数分钟。
         ttl = 60 if 'magik_model_ttft_ms_bucket' in expression else 300
@@ -810,7 +820,9 @@ def decide(data, first_seen, policy=None):
     policy = policy or TrendPolicy()
     if not (Config.GRAFANA_RULES_READ_KEY or Config.GRAFANA_API_KEY) or not Config.VM_QUERY_URL:
         raise ValueError('缺少 Grafana 或 VictoriaMetrics 查询配置')
-    expression, threshold, recovery_threshold, direction = _load_rule(uid)
+    rule = _load_rule(uid)
+    expression, direction = rule.expression, rule.direction
+    threshold, recovery_threshold = rule.threshold, rule.recovery_threshold
     request_metric = (_auto_request_metric(expression, direction) if policy.request_metric == 'auto'
                       else policy.request_metric)
     labels = data['alerts'][0].get('labels') or {}
@@ -818,11 +830,14 @@ def decide(data, first_seen, policy=None):
     if direction == 'higher_worse' and 'magik_model_ttft_ms_bucket' in expression:
         if policy.observe_seconds > TTFT_OBSERVE_LIMIT_SECONDS:
             policy = replace(policy, observe_seconds=TTFT_OBSERVE_LIMIT_SECONDS)
-        # 显式双窗口严重档才直发。普通 P0 标签本身不豁免影响分级。
-        if (labels.get('severity') == 'p0'
-                and latency_impact.original_ttft_expression(expression) != expression):
-            latency_impact.parse_histogram(expression, labels)
-            critical = True
+        # 保留原双窗口逻辑。单窗口须由规则显式指定严重档，普通 P0 仍做影响分级。
+        if labels.get('severity') == 'p0':
+            dual = latency_impact.original_ttft_expression(expression) != expression
+            if dual or rule.critical_ttft:
+                spec = latency_impact.parse_histogram(expression, labels)
+                critical = dual or (spec.metric == 'magik_model_ttft_ms_bucket'
+                                    and spec.quantile in (0.95, 0.99) and spec.divisor == 1000
+                                    and threshold > 0)
     now = time.time()
     started = time.monotonic()
     logger.info('event=trend.query.start rule_uid=%s counter=%s window_seconds=%s step_seconds=15',

@@ -117,6 +117,16 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(self.vm.call_args_list[0].args[0], self.query['model']['expr'])
         self.assertFalse(any('100000' in c.args[0] for c in self.vm.call_args_list))
 
+    def test_single_window_critical_p99_card_guard_keeps_phone_volume_check(self):
+        self.item['annotations'] = {'ttft_policy': 'critical'}
+        self.query['model']['expr'] = histogram('0.99') + (
+            ' and on(tenant,model,ep) (sum by(tenant,model,ep) '
+            '(increase(magik_model_ttft_ms_count{tenant="t",model="m",ep="e"}[5m])) >= 100)')
+        rule = rules._parse(self.item)
+        self.assertFalse(rule.traffic_guard)
+        self.assertEqual(rule.recent_minimum, 100)
+        self.assertIn('[90s]', rules.recent_expression(rule.expression))
+
     def test_fast_paths_are_independent(self):
         self.values = [8, 9]
         self.recent = [8, 8]

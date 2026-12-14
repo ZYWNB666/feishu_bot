@@ -380,7 +380,7 @@ class TraceTests(unittest.TestCase):
         with trace.log_context(maid='evaluation-maid'), \
              patch.object(trend_gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
              patch.object(trend_gate.Config, 'VM_QUERY_URL', 'http://example.test/api/v1/query'), \
-             patch.object(trend_gate, '_load_rule', return_value=('test_metric', 30, 25, 'higher_worse')), \
+             patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('test_metric', 30, 25, 'higher_worse')), \
              patch.object(trend_gate, '_vm_query'), \
              patch.object(trend_gate, '_matching_points', return_value=points), \
              patch.object(trend_gate, '_request_count', return_value=100), \

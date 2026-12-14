@@ -154,7 +154,7 @@ class ShortWindowTests(unittest.TestCase):
             with self.subTest(rows=rows), \
                  patch.object(trend_gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
                  patch.object(trend_gate.Config, 'VM_QUERY_URL', 'http://vm/api/v1/query'), \
-                 patch.object(trend_gate, '_load_rule', return_value=(self.expression, 30, 30, 'higher_worse')), \
+                 patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule(self.expression, 30, 30, 'higher_worse')), \
                  patch.object(trend_gate.time, 'time', return_value=1000), \
                  patch.object(trend_gate, '_vm_query', side_effect=[[], rows]), \
                  patch.object(trend_gate, '_matching_points', return_value=points), \
@@ -173,7 +173,7 @@ class ShortWindowTests(unittest.TestCase):
             with self.subTest(original=original), \
                  patch.object(trend_gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
                  patch.object(trend_gate.Config, 'VM_QUERY_URL', 'http://vm/api/v1/query'), \
-                 patch.object(trend_gate, '_load_rule', return_value=(self.expression, 30, 30, 'higher_worse')), \
+                 patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule(self.expression, 30, 30, 'higher_worse')), \
                  patch.object(trend_gate, '_vm_query', return_value=[]), \
                  patch.object(trend_gate, '_matching_points', return_value=[]), \
                  patch.object(trend_gate, '_request_count', return_value=100), \
@@ -521,7 +521,7 @@ class LabelPolicyTests(unittest.TestCase):
                        'alertname': 'Kimi-TPOT', 'severity': 'p0'},
         }]}
         trend_gate._global_policy.cache_clear()
-        rule = patch.object(trend_gate, '_load_rule', return_value=(
+        rule = patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule(
             'rate(magik_model_tpot_ms_bucket[1m])', 30, 25, 'higher_worse'))
         rule.start()
         self.addCleanup(rule.stop)
@@ -606,7 +606,7 @@ class LabelPolicyTests(unittest.TestCase):
         policy = trend_gate.get_policy({'trend_policy': {'match_all': True}})
         with patch.object(trend_gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
              patch.object(trend_gate.Config, 'VM_QUERY_URL', 'http://vm/api/v1/query'), \
-             patch.object(trend_gate, '_load_rule', return_value=(
+             patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule(
                  'rate(magik_model_ttft_ms_bucket[5m])', 4, 4, 'higher_worse')), \
              patch.object(trend_gate, '_vm_query', return_value=[]), \
              patch.object(trend_gate, '_matching_points', return_value=[]), \
@@ -617,7 +617,7 @@ class LabelPolicyTests(unittest.TestCase):
 
     def test_unsupported_auto_rule_bypasses_state_and_uses_original_send(self):
         policy = trend_gate.get_policy({'trend_policy': {'match_all': True}})
-        with patch.object(trend_gate, '_load_rule', return_value=('up', 1, 1, 'lower_worse')), \
+        with patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('up', 1, 1, 'lower_worse')), \
              patch.object(trend_gate, 'get_state') as state, \
              patch.object(alert_handler, '_process_single_alert_config', return_value={'success': True}) as send:
             result = alert_handler._process_trend_config(
@@ -629,7 +629,7 @@ class LabelPolicyTests(unittest.TestCase):
     def test_unsupported_rules_and_rule_query_failures_keep_original_entry(self):
         with patch.object(trend_gate.Config, 'TREND_GATE_MODE', 'all'), \
              patch.object(trend_gate, 'enabled_policies', return_value={}), \
-             patch.object(trend_gate, '_load_rule', return_value=('up', 1, 1, 'lower_worse')) as load:
+             patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('up', 1, 1, 'lower_worse')) as load:
             self.assertFalse(trend_gate.is_enabled_for(self.data))
             load.side_effect = RuntimeError('Grafana unavailable')
             self.assertFalse(trend_gate.is_enabled_for(self.data))
@@ -738,12 +738,12 @@ class DirectionTests(unittest.TestCase):
                  'unloadEvaluator': {'params': [0.995]}}]}}]}
         with patch.object(trend_gate, '_rule_cache', {}), \
              patch.object(trend_gate, '_request_json', return_value=body):
-            self.assertEqual(trend_gate._load_rule('x'), ('success_rate', 0.99, 0.995, 'lower_worse'))
+            self.assertEqual(trend_gate._load_rule('x'), trend_gate.TrendRule('success_rate', 0.99, 0.995, 'lower_worse'))
         policy = trend_gate.TrendPolicy(request_metric='requests_total', slow_window_seconds=900)
         data = {'alerts': [{'generatorURL': 'https://g/alerting/grafana/x/view', 'labels': {'model': 'm'}}]}
         with patch.object(trend_gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
              patch.object(trend_gate.Config, 'VM_QUERY_URL', 'http://vm/api/v1/query'), \
-             patch.object(trend_gate, '_load_rule', return_value=('q', .99, .995, 'lower_worse')), \
+             patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('q', .99, .995, 'lower_worse')), \
              patch.object(trend_gate.time, 'time', return_value=1000), \
              patch.object(trend_gate, '_vm_query', return_value=[{'metric': {'model': 'm'}, 'values': self.points(.98)}]) as query, \
              patch.object(trend_gate, '_request_count', return_value=100) as count:
@@ -915,7 +915,7 @@ class DigestTests(unittest.TestCase):
                                                       'tenant': 't', 'model': 'm', 'ep': 'e'}}]}}
 
     def test_card_hash_ignores_update_clock_and_never_renders_mentions(self):
-        with patch.object(trend_gate, '_load_rule', return_value=('q', .99, .995, 'lower_worse')):
+        with patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('q', .99, .995, 'lower_worse')):
             first, digest = trend_digest.build_card([self.row], now=self.now)
             _, unchanged = trend_digest.build_card([self.row], now=self.now + timedelta(seconds=5))
             _, changed = trend_digest.build_card([{**self.row, 'metric_value': .97}], now=self.now)
@@ -942,7 +942,7 @@ class DigestTests(unittest.TestCase):
         with patch.object(trend_digest, '_load_rows', side_effect=lambda: (rows, dict(saved))), \
              patch.object(trend_digest, '_save_digest', side_effect=save), \
              patch.object(trend_digest, 'build_card', side_effect=lambda items: original_build(items, self.now)), \
-             patch.object(trend_gate, '_load_rule', return_value=('q', 30, 25, 'higher_worse')):
+             patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('q', 30, 25, 'higher_worse')):
             trend_digest.update_digests(client)
             self.assertEqual(client.send.call_count, 2)
             g_card = json.loads(client.send.call_args_list[0].args[3])
@@ -967,7 +967,7 @@ class DigestTests(unittest.TestCase):
         with patch.object(trend_digest, '_load_rows', return_value=(
                 [self.row, {**self.row, 'group_id': 'h'}], {'g': {'message_id': 'mid-g'}})), \
              patch.object(trend_digest, '_save_digest') as save, \
-             patch.object(trend_gate, '_load_rule', return_value=('q', 30, 25, 'higher_worse')):
+             patch.object(trend_gate, '_load_rule', return_value=trend_gate.TrendRule('q', 30, 25, 'higher_worse')):
             trend_digest.update_digests(client)
             self.assertEqual(save.call_count, 1)
             self.assertEqual(save.call_args.args[0], 'h')
@@ -1051,7 +1051,7 @@ class TrendFailureTests(unittest.TestCase):
             self.assertTrue(request.call_args.args[0].endswith('/api/v1/provisioning/alert-rules'))
             self.assertNotIn('deleted', trend_gate._rule_cache)
             # 同 UID 恢复后能立即重新加载，不保存永久负缓存。
-            self.assertEqual(trend_gate._load_rule('deleted'), ('metric', 30, 30, 'higher_worse'))
+            self.assertEqual(trend_gate._load_rule('deleted'), trend_gate.TrendRule('metric', 30, 30, 'higher_worse'))
 
     def test_404_with_missing_confirmation_does_not_close_rule(self):
         cases = ([{'uid': 'r'}], [], {'message': 'bad format'}, [{}], RuntimeError('Grafana timeout'))

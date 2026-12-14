@@ -71,12 +71,13 @@ class TTFTTimingTests(unittest.TestCase):
         return (f'max without (ttft_window) (\n({original})\n'
                 f'or label_replace(({recent}), "ttft_window", "90s", "", "")\n)')
 
-    def decide(self, expression, points, count=200, *, severity='p0', elapsed=0, wait=180, direction='higher_worse'):
+    def decide(self, expression, points, count=200, *, severity='p0', elapsed=0, wait=180,
+               direction='higher_worse', critical=False):
         labels = dict(LABELS, ep='e', severity=severity)
         data = {'alerts': [{'labels': labels, 'generatorURL': 'https://g/alerting/grafana/r/view'}]}
         with patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
              patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
-             patch.object(gate, '_load_rule', return_value=(expression, 45, 40, direction)), \
+             patch.object(gate, '_load_rule', return_value=gate.TrendRule(expression, 45, 40, direction, critical)), \
              patch.object(gate, '_vm_query', return_value=[dict(metric=labels, values=points)]) as query, \
              patch.object(gate, '_request_count', return_value=count), \
              patch.object(gate, '_latency_decision', side_effect=lambda decision, *args: decision) as grade, \
@@ -84,6 +85,32 @@ class TTFTTimingTests(unittest.TestCase):
             result = gate.decide(data, NOW-elapsed, gate.TrendPolicy(request_metric='auto', observe_seconds=wait))
             self.assertEqual(query.call_args.args[0], expression)
             return result, grade.called
+
+    def test_single_window_critical_policy_read_from_grafana(self):
+        body = {'condition': 'B', 'labels': {'severity': 'p0'}, 'annotations': {'ttft_policy': 'critical'},
+                'data': [{'refId': 'A', 'model': {'expr': self.long}},
+                         {'refId': 'B', 'model': {'type': 'threshold', 'expression': 'A',
+                          'conditions': [{'evaluator': {'type': 'gt', 'params': [70]}}]}}]}
+        for fields, expected in [({}, True), ({'isPaused': True}, False), ({'annotations': {}}, False),
+                                 ({'labels': {'severity': 'p1'}}, False)]:
+            with patch.object(gate, '_rule_cache', {}), \
+                 patch.object(gate, '_request_json', return_value={**body, **fields}) as request:
+                self.assertEqual(gate._load_rule('r').critical_ttft, expected)
+                self.assertEqual(gate._load_rule('r').critical_ttft, expected)
+                request.assert_called_once()
+
+    def test_single_window_critical_rechecks_volume_and_threshold(self):
+        for expr in (self.long, self.long.replace('0.95', '0.99')):
+            for value, age, count, send in [(45.01, 30, 200, True), (45, 30, 200, False),
+                                            (50, 60, 200, False), (50, 30, 0, False)]:
+                result, graded = self.decide(expr, [(NOW-age, value)], count, critical=True)
+                self.assertFalse(graded)
+                self.assertEqual(result.action == 'send' and result.notification_severity == 'p0', send)
+        for expr, severity in [(self.long, 'p1'), (self.long.replace('0.95', '0.90'), 'p0'),
+                               (self.long.replace('ttft', 'tpot'), 'p0')]:
+            points = [(t, 50) for t in range(NOW-180, NOW+1, 15)]
+            _, graded = self.decide(expr, points, critical=True, severity=severity)
+            self.assertTrue(graded)
 
     def test_dual_preserves_business_expression_and_matches_both_windows(self):
         for original, recent in ((self.long, self.short),
@@ -144,7 +171,7 @@ class ImpactAlgorithmTests(unittest.TestCase):
             with self.subTest(percentile=percentile), \
                  patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
                  patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
-                 patch.object(gate, '_load_rule', return_value=(expression, threshold, recovery, 'higher_worse')), \
+                 patch.object(gate, '_load_rule', return_value=gate.TrendRule(expression, threshold, recovery, 'higher_worse')), \
                  patch.object(gate, '_vm_query', return_value=results) as query, \
                  patch.object(impact, 'read_windows', return_value=windows) as read, \
                  patch.object(gate, '_request_count', return_value=1000), \
@@ -843,7 +870,7 @@ class NotificationTests(unittest.TestCase):
     def test_low_main_samples_remain_original_and_never_downgrade(self):
         with patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
              patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
-             patch.object(gate, '_load_rule', return_value=(EXPR, 30, 30, 'higher_worse')), \
+             patch.object(gate, '_load_rule', return_value=gate.TrendRule(EXPR, 30, 30, 'higher_worse')), \
              patch.object(gate, '_vm_query', return_value=[{'metric': LABELS, 'values': [[NOW, '35']]}]), patch.object(gate, '_request_count', return_value=0), \
              patch.object(gate, '_latency_decision') as evaluate:
             result = gate.decide(self.data, NOW, gate.TrendPolicy(request_metric='auto'))
@@ -859,7 +886,7 @@ class NotificationTests(unittest.TestCase):
                 queries.append(responses({'200': 1000}))
             with self.subTest(grade=grade), patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
                  patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
-                 patch.object(gate, '_load_rule', return_value=(EXPR, 30, 30, 'higher_worse')), \
+                 patch.object(gate, '_load_rule', return_value=gate.TrendRule(EXPR, 30, 30, 'higher_worse')), \
                  patch.object(gate, '_vm_query', side_effect=queries), \
                  patch.object(gate, '_request_count', return_value=1000), patch.object(gate.time, 'time', return_value=NOW):
                 result = gate.decide(self.data, 820, gate.TrendPolicy(request_metric='auto'))
@@ -869,7 +896,7 @@ class NotificationTests(unittest.TestCase):
         results = [{'metric': LABELS, 'values': [[t, '31'] for t in range(820, 1001, 15)]}]
         with patch.object(gate.Config, 'GRAFANA_RULES_READ_KEY', 'test'), \
              patch.object(gate.Config, 'VM_QUERY_URL', 'http://test/api/v1/query'), \
-             patch.object(gate, '_load_rule', return_value=(EXPR, 30, 30, 'higher_worse')), \
+             patch.object(gate, '_load_rule', return_value=gate.TrendRule(EXPR, 30, 30, 'higher_worse')), \
              patch.object(gate, '_vm_query', side_effect=[results, []]), \
              patch.object(gate, '_request_count', return_value=1000), patch.object(gate.time, 'time', return_value=NOW), \
              patch.object(gate, 'get_state', return_value=None), patch.object(gate, 'log_decision'), \

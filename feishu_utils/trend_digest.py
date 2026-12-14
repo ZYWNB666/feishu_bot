@@ -49,8 +49,8 @@ def build_card(rows, now=None):
         uid = row['rule_uid']
         if uid not in thresholds:
             try:
-                _, threshold, _, direction = trend_gate._load_rule(uid)
-                thresholds[uid] = ('<=' if direction == 'lower_worse' else '>=', threshold)
+                rule = trend_gate._load_rule(uid)
+                thresholds[uid] = ('<=' if rule.direction == 'lower_worse' else '>=', rule.threshold)
             except Exception:
                 logger.exception('观察卡片读取阈值失败: group_id=%s rule_uid=%s', row['group_id'], uid)
                 thresholds[uid] = ('', None)

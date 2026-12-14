@@ -95,6 +95,12 @@ _DUAL_TTFT = re.compile(
     r'\s*""\s*,\s*""\s*\)\s*\)\s*', re.S)
 
 
+def critical_ttft_policy(rule):
+    """只信任 Grafana 规则定义中的显式 P0 策略，不读取 Webhook 传来的注解。"""
+    return (not rule.get('isPaused') and (rule.get('labels') or {}).get('severity') == 'p0'
+            and (rule.get('annotations') or {}).get('ttft_policy') == 'critical')
+
+
 def original_ttft_expression(expression):
     """同一规则并行检测长短窗口，电话复查必须独立验证长窗，不能用两者的最大值替代。"""
     if not re.match(r'\s*max\s+without\s*\(\s*ttft_window\b', expression):

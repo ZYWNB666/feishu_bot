@@ -91,6 +91,9 @@ def _parse(item):
     if not compound and threshold <= 0:
         return None
     guarded = compound or 'magik_model_ttft_ms_count' in expr or 'magik_model_prompt_tokens_total' in expr
+    # 显式严重档的卡片样本门槛不能替代电话独立流量检查（尤其 P99 需 300 次）。
+    if latency_impact.critical_ttft_policy(item) and q in (0.95, 0.99) and not compound:
+        guarded = False
     # 双窗短支已明确要求 90 秒至少 100 条，不能据此跳过长窗的独立流量门槛。
     recent_minimum = max(100 if original != expr else 20, math.ceil(1 / (1 - q)))
     return Rule(datasource, expr, threshold, q, compound, guarded, recent_minimum)
