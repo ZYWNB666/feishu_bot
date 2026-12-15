@@ -91,7 +91,7 @@ def _validate_guard(left, guard, histogram, groups):
 
 _DUAL_TTFT = re.compile(
     r'\s*max\s+without\s*\(\s*ttft_window\s*\)\s*\(\s*\((?P<long>.+?)\)\s+or\s+'
-    r'label_replace\s*\(\s*\((?P<short>.+)\)\s*,\s*"ttft_window"\s*,\s*"90s"\s*,'
+    r'label_replace\s*\(\s*\((?P<short>.+)\)\s*,\s*"ttft_window"\s*,\s*"(?P<window>90s|1m)"\s*,'
     r'\s*""\s*,\s*""\s*\)\s*\)\s*', re.S)
 
 
@@ -103,28 +103,33 @@ def critical_ttft_policy(rule):
 
 def original_ttft_expression(expression):
     """同一规则并行检测长短窗口，电话复查必须独立验证长窗，不能用两者的最大值替代。"""
+    return ttft_windows(expression)[0]
+
+
+def ttft_windows(expression):
+    """返回独立长窗查询及经过校验的告警短窗，单窗口的第二项为 None。"""
     if not re.match(r'\s*max\s+without\s*\(\s*ttft_window\b', expression):
-        return expression
+        return expression, None
     match = _DUAL_TTFT.fullmatch(expression)
     if not match:
         raise ValueError('TTFT 双窗口结构不完整')
-    long, short = (part.strip() for part in match.groups())
-    # 两支必须是同一分位、选择器、分组、单位。仅新短窗增加独立样本门槛。
+    long, short, window = (part.strip() for part in match.groups())
+    # 两支必须是同一分位、选择器、分组、单位。短窗的标签、桶和计数窗口必须一致。
     dims = {'tenant': '_', 'model': '_'}
-    spec = _parse_single(long, dims)
+    spec = _parse_single(long, dims, expected_window='5m' if window == '1m' else None)
     if (spec.metric != 'magik_model_ttft_ms_bucket' or 'ttft_window' in spec.groups
-            or _parse_single(short, dims) != spec
-            or not re.search(r'\[90s\]\s*\)\s*\)\s*>=\s*100\s*\)\s*$', short)
+            or _parse_single(short, dims, expected_window=window) != spec
+            or not re.search(r'\]\s*\)\s*\)\s*>=\s*100\s*\)\s*$', short)
             or 'magik_model_ttft_ms_count' not in short):
         raise ValueError('TTFT 双窗口维度、分位、单位或样本门槛不匹配')
-    return long
+    return long, window
 
 
 def parse_histogram(expression, labels, *, allow_max=False):
     return _parse_single(original_ttft_expression(expression), labels, allow_max=allow_max)
 
 
-def _parse_single(expression, labels, *, allow_max=False):
+def _parse_single(expression, labels, *, allow_max=False, expected_window=None):
     # 主序列仍查询完整 Grafana PromQL。只在提取桶定义时分离过滤条件，跳过字符串内的关键字。
     guard = next((m for m in re.finditer(_STRING + r'|\band\s+on\s*\((?P<on>[\w,\s]+)\)\s*\(', expression)
                   if m['on']), None)
@@ -140,6 +145,8 @@ def _parse_single(expression, labels, *, allow_max=False):
         r'(?:/\s*(?P<divisor>1000(?:\.0+)?|1(?:\.0+)?))?', expression)
     if not match:
         raise ValueError('不支持此延迟表达式或单位转换')
+    if expected_window and match['window'] != expected_window:
+        raise ValueError('TTFT 直方图窗口与告警规则不匹配')
     groups = tuple(name.strip() for name in match['groups'].split(','))
     dimensions = {key: labels[key] for key in ('tenant', 'model', 'ep') if labels.get(key)}
     if (not dimensions or 'le' not in groups or len(groups) != len(set(groups))

@@ -67,9 +67,9 @@ class TTFTTimingTests(unittest.TestCase):
     short = long.replace('[5m]', '[90s]')
 
     @staticmethod
-    def dual(original, recent):
+    def dual(original, recent, window='90s'):
         return (f'max without (ttft_window) (\n({original})\n'
-                f'or label_replace(({recent}), "ttft_window", "90s", "", "")\n)')
+                f'or label_replace(({recent}), "ttft_window", "{window}", "", "")\n)')
 
     def decide(self, expression, points, count=200, *, severity='p0', elapsed=0, wait=180,
                direction='higher_worse', critical=False):
@@ -124,6 +124,22 @@ class TTFTTimingTests(unittest.TestCase):
                        self.short.replace('>= 100', '>= 10'), self.short.replace('ttft', 'tpot')):
             with self.subTest(recent=recent), self.assertRaises(ValueError):
                 impact.original_ttft_expression(self.dual(self.long, recent))
+
+    def test_one_minute_dual_window_validates_both_windows_and_sends_p0(self):
+        short = self.long.replace('[5m]', '[1m]')
+        for quantile in ('0.95', '0.99'):
+            long = self.long.replace('0.95', quantile)
+            expr = self.dual(long, short.replace('0.95', quantile), '1m')
+            self.assertEqual(impact.ttft_windows(expr), (long.strip(), '1m'))
+            result, graded = self.decide(expr, [(NOW-30, 75)], critical=True)
+            self.assertFalse(graded)
+            self.assertEqual((result.action, result.notification_severity), ('send', 'p0'))
+        for expr in (self.dual(self.long, short), self.dual(self.long, self.short, '1m'),
+                     self.dual(short, short, '1m'), self.dual(self.long, short.replace('100\n', '99\n'), '1m'),
+                     self.dual(self.long, short.replace('1m', '90s', 1), '1m'),
+                     self.dual(self.long, short.replace('1m', '15s'), '15s')):
+            with self.subTest(expr=expr), self.assertRaises(ValueError):
+                impact.original_ttft_expression(expr)
 
     def test_critical_can_emit_at_first_fresh_point_and_after_p1(self):
         dual = self.dual(self.long, self.short)

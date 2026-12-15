@@ -214,6 +214,31 @@ class RuleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rules.recent_expression(histogram() + ' + magik_model_ttft_ms_bucket')
 
+    def test_one_minute_alert_branch_leaves_phone_policy_and_queries_unchanged(self):
+        guard = (' and on (tenant, model, ep) (sum by (tenant, model, ep) '
+                 '(increase(magik_model_ttft_ms_count{tenant="t",model="m",ep="e"}[5m])) >= 100)')
+        self.item['annotations'] = {'ttft_policy': 'critical'}
+        for q, minimum, age in [('0.95', 100, 420), ('0.99', 300, 600)]:
+            self.original = histogram(q) + guard
+            self.query['model']['expr'] = self.original
+            previous = rules._parse(self.item)
+            short = self.original.replace('[5m]', '[1m]')
+            self.query['model']['expr'] = (f'max without (ttft_window) (({self.original}) or '
+                                           f'label_replace(({short}), "ttft_window", "1m", "", ""))')
+            self.assertEqual(rules._parse(self.item), previous)
+            self.vm.reset_mock()
+            self.values, self.recent = [3, 4], [12, 13]
+            self.assertEqual(self.evaluate(age).reason, 'metric_below_threshold')
+            self.assertEqual(self.vm.call_args.args[0], self.original)
+            self.values, self.recent = [5, 6], [4, 6]
+            self.assertEqual(self.evaluate(age).reason, 'recent_below_threshold')
+            self.recent = [5, 6]
+            self.traffic = [minimum-1, minimum]
+            self.assertEqual(self.evaluate(age).reason, 'low_traffic')
+            self.traffic = [minimum, minimum]
+            self.assertTrue(self.evaluate(age).eligible)
+            self.assertFalse(any('ttft_window' in c.args[0] for c in self.vm.call_args_list))
+
     def test_dual_window_never_substitutes_short_peak_for_business_condition(self):
         self.original = histogram('0.95')
         guard = (' and on (tenant, model, ep) (sum by (tenant, model, ep) '

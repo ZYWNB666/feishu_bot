@@ -74,7 +74,7 @@ def _parse(item):
         return None
     source = queries[condition['expression']]
     original = source['model'].get('expr') or ''
-    expr = latency_impact.original_ttft_expression(original)
+    expr, alert_window = latency_impact.ttft_windows(original)
     evaluator = condition['conditions'][0]['evaluator']
     if evaluator['type'] != 'gt' or not _BUCKET.search(expr):
         return None
@@ -94,8 +94,8 @@ def _parse(item):
     # 显式严重档的卡片样本门槛不能替代电话独立流量检查（尤其 P99 需 300 次）。
     if latency_impact.critical_ttft_policy(item) and q in (0.95, 0.99) and not compound:
         guarded = False
-    # 双窗短支已明确要求 90 秒至少 100 条，不能据此跳过长窗的独立流量门槛。
-    recent_minimum = max(100 if original != expr else 20, math.ceil(1 / (1 - q)))
+    # 仅 90s 告警分支与电话复核同窗。1m 只提早群通知，不改变原有电话样本门槛。
+    recent_minimum = max(100 if alert_window == '90s' else 20, math.ceil(1 / (1 - q)))
     return Rule(datasource, expr, threshold, q, compound, guarded, recent_minimum)
 
 
